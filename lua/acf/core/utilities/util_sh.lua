@@ -658,6 +658,7 @@ do -- Attachment storage
 	local GetAll    = EntMeta.GetAttachments
 	local Lookup    = EntMeta.LookupAttachment
 	local Models    = {}
+	local BadModels = {}
 
 	local function GetModelData(Model, NoCreate)
 		local Table = Models[Model]
@@ -701,10 +702,15 @@ do -- Attachment storage
 
 	local function GetAttachData(Entity)
 		local Model = Entity:GetModel()
+		if not Model then return end
 
-		if not Model or IsUseless(Model) then return end
+		if BadModels[Model] == nil then
+			BadModels[Model] = IsUseless(Model)
+		end
 
-		local Data  = Entity.AttachData
+		if BadModels[Model] == true then return end
+
+		local Data = Entity.AttachData
 
 		if not Data or Data.Model ~= Model then
 			local Attachments = GetModelData(Model)
@@ -1229,6 +1235,7 @@ do -- Reload related
 
 	--- Configures a lua seat after it has been created.
 	--- Whenever the seat is created, this should be called after.
+	--- @param Entity any The entity to attach the seat to
 	--- @param Pod any The seat to configure
 	--- @param Player any The owner of the seat
 	function ACF.ConfigureLuaSeat(Entity, Pod, Player)
@@ -1349,5 +1356,33 @@ do
 		end
 
 		return sign .. result .. (fraction and "." .. fraction or "")
+	end
+end
+
+do
+	local Offset = Vector(0, 0, 256)
+
+	--- Shared implementation of UTIL_DropToFloor (roughly).
+	--- @param Entity any The entity to try dropping to the floor
+	function ACF.DropToFloor(Entity)
+		Entity:SetGroundEntity(NULL)
+
+		local EntPos = Entity:GetPos()
+		local EntCollisionGroup = Entity:GetCollisionGroup()
+		local TraceCollisionGroup = EntCollisionGroup == COLLISION_GROUP_PUSHAWAY and COLLISION_GROUP_NONE or EntCollisionGroup
+		local Trace = util.TraceEntity({
+			start = EntPos,
+			endpos = EntPos - Offset,
+			collisiongroup = TraceCollisionGroup,
+			filter = Entity,
+		}, Entity)
+
+		if Trace.AllSolid then return -1 end
+		if Trace.Fraction == 1 then return 0 end
+
+		Entity:SetPos(Trace.HitPos)
+		Entity:SetGroundEntity(Trace.Entity)
+
+		return 1
 	end
 end
