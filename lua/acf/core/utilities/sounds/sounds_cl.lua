@@ -101,6 +101,28 @@ end
 
 do -- Processing adjustable sounds (for example, engine noises)
 	local IsValid = IsValid
+	local WavOriginsToUpdate = {}
+
+	hook.Add("Think", "UpdateSoundPos", function()
+		for _, Origin in pairs(WavOriginsToUpdate) do
+			local channel = Origin.Sound
+
+			if not IsValid(channel) then
+				table.RemoveByValue(WavOriginsToUpdate, Origin)
+				return
+			end
+			local left  = -LocalPlayer():GetRight()
+			local dir   = (Origin:GetPos() - LocalPlayer():GetPos()):GetNormalized()
+			local pan   = 1 - left:Dot(dir) - 1
+
+			local distance = Origin:GetPos():Distance(LocalPlayer():GetPos())
+			local volume   = Origin.wavVolume * (1 - math.Clamp((distance - Origin.wavFadeMin) / (Origin.wavFadeMax - Origin.wavFadeMin), -1, 1))
+
+			channel:SetPos(Origin:GetPos())
+			channel:SetVolume(volume)
+			channel:SetPan(pan)
+		end
+	end)
 
 	--- Updates an adjustable sound on the origin with the given parameters.  
 	--- If the sound is not currently playing, it will be forced to do so.  
@@ -116,12 +138,13 @@ do -- Processing adjustable sounds (for example, engine noises)
 
 		Volume = Volume * ACF.Volume
 
-		if Sound:IsPlaying() then
-			Sound:ChangePitch(Pitch, 0.05)
-			Sound:ChangeVolume(Volume, 0.05)
+		if Origin.wavWorkaround then
+			Origin.wavVolume = Volume
 		else
-			Sound:PlayEx(Volume, Pitch)
+			Sound:SetVolume(Volume)
 		end
+
+		Sound:SetPlaybackRate(Pitch / 100)
 	end
 
 	--- Creates a sound patch with the given parameters on the origin entity.  
@@ -130,9 +153,69 @@ do -- Processing adjustable sounds (for example, engine noises)
 	--- @param Path string The path to the sound to be played local to the game's sound folder
 	--- @param Pitch integer The sound's pitch from 0-255
 	--- @param Volume number A float representing the sound's volume
-	function Sounds.CreateAdjustableSound(Origin, Path, Pitch, Volume)
+	function Sounds.CreateAdjustableSound(Origin, Path, Pitch, Volume, FadeMin, FadeMax)
 		if not IsValid(Origin) then return end
 		if Origin.Sound then return end
+
+		--Path = string.Replace(Path, ".wav", ".mp3")
+
+		FadeMin = FadeMin or 1500
+		FadeMax = FadeMax or 5000
+
+		Path = "sound/" .. Path
+		local arguments
+		Origin.wavWorkaround = string.EndsWith(Path, ".wav")  -- .wav doesnt allow 3d for some reason
+
+		if Origin.wavWorkaround then
+			arguments = "noplay mono"
+			Origin.wavVolume = Volume
+			Origin.wavPitch  = Pitch
+		else
+			arguments = "noplay mono 3d"
+		end
+
+		sound.PlayFile( Path, arguments, function(channel, errorCode, errorString)
+			if channel == nil then
+				print("error " .. errorCode .. ": " .. errorString)
+				return
+			end
+
+			if Origin.wavWorkaround then
+				table.insert(WavOriginsToUpdate, Origin)
+				Origin.wavFadeMin = FadeMin
+				Origin.wavFadeMax = FadeMax
+			else
+				channel:Set3DEnabled( true )
+				channel:SetPos(Origin:GetPos())
+				channel:Set3DFadeDistance(FadeMin, FadeMax)
+			end
+
+			channel:EnableLooping(true)
+			Sounds.UpdateAdjustableSound(Origin, Pitch, Volume)
+
+			local left  = -LocalPlayer():GetRight()
+			local dir   = (Origin:GetPos() - LocalPlayer():GetPos()):GetNormalized()
+			local pan   = 1 - left:Dot(dir) - 1
+
+			local distance = Origin:GetPos():Distance(LocalPlayer():GetPos())
+			local volume   = Origin.wavVolume * (1 - math.Clamp((distance - Origin.wavFadeMin) / (Origin.wavFadeMax - Origin.wavFadeMin), -1, 1))
+
+			channel:SetPos(Origin:GetPos())
+			channel:SetVolume(volume)
+			channel:SetPan(pan)
+
+			channel:Play()
+			Origin.Sound = channel
+
+			Origin:CallOnRemove("ACF_ForceStopAdjustableSound", function(Entity)
+				table.RemoveByValue(WavOriginsToUpdate, Origin)
+				Origin.Sound:Stop()
+				Sounds.DestroyAdjustableSound(Entity, true)
+			end)
+		end)
+
+
+		--[[
 
 		local Sound = CreateSound(Origin, Path)
 		Origin.Sound = Sound
@@ -143,13 +226,14 @@ do -- Processing adjustable sounds (for example, engine noises)
 		end)
 
 		Sounds.UpdateAdjustableSound(Origin, Pitch, Volume)
+		]]
 	end
 
 	--- Stops an existing adjustable sound on the origin.
 	--- @param Origin table The entity to stop the sound on
 	function Sounds.DestroyAdjustableSound(Origin, _)
 		local Current = Origin.Sound
-		if not Current then return end
+		if not Current or not IsValid(Current) then return end
 
 		Current:Stop()
 		Origin.Sound = nil
