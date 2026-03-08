@@ -107,19 +107,20 @@ do -- Processing adjustable sounds (for example, engine noises)
 		for _, Origin in pairs(WavOriginsToUpdate) do
 			local channel = Origin.Sound
 
-			if not IsValid(channel) then
+			if not IsValid(Origin) or not IsValid(channel) then
 				table.RemoveByValue(WavOriginsToUpdate, Origin)
 				return
 			end
-			local left  = -LocalPlayer():GetRight()
-			local dir   = (Origin:GetPos() - LocalPlayer():GetPos()):GetNormalized()
+
+			local left  = -EyeAngles():Right()
+			local dir   = (Origin:GetPos() - EyePos()):GetNormalized()
 			local pan   = 1 - left:Dot(dir) - 1
 
-			local distance = Origin:GetPos():Distance(LocalPlayer():GetPos())
-			local volume   = Origin.wavVolume * (1 - math.Clamp((distance - Origin.wavFadeMin) / (Origin.wavFadeMax - Origin.wavFadeMin), -1, 1))
+			local distance     = Origin:GetPos():Distance(EyePos())
+			local distanceMult = (1 - math.Clamp((distance - Origin.wavFadeMin) / (Origin.wavFadeMax - Origin.wavFadeMin), 0, 1))
 
 			channel:SetPos(Origin:GetPos())
-			channel:SetVolume(volume)
+			channel:SetVolume(Origin.wavVolume * distanceMult)
 			channel:SetPan(pan)
 		end
 	end)
@@ -136,7 +137,7 @@ do -- Processing adjustable sounds (for example, engine noises)
 		local Sound = Origin.Sound
 		if not Sound then return end
 
-		Volume = Volume * ACF.Volume
+		Volume = Volume * ACF.Volume * 0.5
 
 		if Origin.wavWorkaround then
 			Origin.wavVolume = Volume
@@ -159,8 +160,8 @@ do -- Processing adjustable sounds (for example, engine noises)
 
 		--Path = string.Replace(Path, ".wav", ".mp3")
 
-		FadeMin = FadeMin or 1500
-		FadeMax = FadeMax or 5000
+		FadeMin = FadeMin or 500
+		FadeMax = FadeMax or 3500
 
 		Path = "sound/" .. Path
 		local arguments
@@ -191,25 +192,16 @@ do -- Processing adjustable sounds (for example, engine noises)
 			end
 
 			channel:EnableLooping(true)
-			Sounds.UpdateAdjustableSound(Origin, Pitch, Volume)
-
-			local left  = -LocalPlayer():GetRight()
-			local dir   = (Origin:GetPos() - LocalPlayer():GetPos()):GetNormalized()
-			local pan   = 1 - left:Dot(dir) - 1
-
-			local distance = Origin:GetPos():Distance(LocalPlayer():GetPos())
-			local volume   = Origin.wavVolume * (1 - math.Clamp((distance - Origin.wavFadeMin) / (Origin.wavFadeMax - Origin.wavFadeMin), -1, 1))
-
 			channel:SetPos(Origin:GetPos())
-			channel:SetVolume(volume)
-			channel:SetPan(pan)
+			channel:SetVolume(0)
+			channel:SetPlaybackRate(Pitch / 100)
+			Sounds.UpdateAdjustableSound(Origin, Pitch, Volume)
 
 			channel:Play()
 			Origin.Sound = channel
 
 			Origin:CallOnRemove("ACF_ForceStopAdjustableSound", function(Entity)
 				table.RemoveByValue(WavOriginsToUpdate, Origin)
-				Origin.Sound:Stop()
 				Sounds.DestroyAdjustableSound(Entity, true)
 			end)
 		end)
