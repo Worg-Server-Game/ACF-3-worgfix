@@ -131,7 +131,9 @@ do -- Processing adjustable sounds (for example, engine noises)
 	--- @param Origin table The entity to update the sound on
 	--- @param Pitch integer The sound's pitch from 0-255
 	--- @param Volume number A float representing the sound's volume
-	function Sounds.UpdateAdjustableSound(Origin, Pitch, Volume)
+	--- @param FadeMin number Distance at which sound will heard at full volume
+	--- @param FadeMax number Distance at which sound will not be heard
+	function Sounds.UpdateAdjustableSound(Origin, Pitch, Volume, FadeMin, FadeMax)
 		if not IsValid(Origin) then return end
 
 		local Sound = Origin.Sound
@@ -141,8 +143,14 @@ do -- Processing adjustable sounds (for example, engine noises)
 
 		if Origin.wavWorkaround then
 			Origin.wavVolume = Volume
+
+			Origin.wavFadeMin = FadeMin or Origin.wavFadeMin
+			Origin.wavFadeMax = FadeMax or Origin.wavFadeMax
 		else
 			Sound:SetVolume(Volume)
+			if FadeMin and FadeMax then
+				Sound:Set3DFadeDistance(FadeMin, FadeMax)
+			end
 		end
 
 		Sound:SetPlaybackRate(Pitch / 100)
@@ -154,6 +162,8 @@ do -- Processing adjustable sounds (for example, engine noises)
 	--- @param Path string The path to the sound to be played local to the game's sound folder
 	--- @param Pitch integer The sound's pitch from 0-255
 	--- @param Volume number A float representing the sound's volume
+	--- @param FadeMin number Distance at which sound will heard at full volume
+	--- @param FadeMax number Distance at which sound will not be heard
 	function Sounds.CreateAdjustableSound(Origin, Path, Pitch, Volume, FadeMin, FadeMax)
 		if not IsValid(Origin) then return end
 		if Origin.Sound then return end
