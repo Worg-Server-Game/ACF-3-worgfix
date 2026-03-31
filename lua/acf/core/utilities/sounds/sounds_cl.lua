@@ -113,10 +113,10 @@ do -- Processing adjustable sounds (for example, engine noises)
 			end
 
 			local left  = -EyeAngles():Right()
-			local dir   = (Origin:GetPos() - EyePos()):GetNormalized()
+			local dir   = (Origin:GetPos() - MainEyePos()):GetNormalized()
 			local pan   = 1 - left:Dot(dir) - 1
 
-			local distance     = Origin:GetPos():Distance(EyePos())
+			local distance     = Origin:GetPos():Distance(MainEyePos())
 			local distanceMult = (1 - math.Clamp((distance - Origin.wavFadeMin) / (Origin.wavFadeMax - Origin.wavFadeMin), 0, 1))
 
 			channel:SetPos(Origin:GetPos())
@@ -175,7 +175,7 @@ do -- Processing adjustable sounds (for example, engine noises)
 
 		Path = "sound/" .. Path
 		local arguments
-		Origin.wavWorkaround = string.EndsWith(Path, ".wav")  -- .wav doesnt allow 3d for some reason
+		Origin.wavWorkaround = string.EndsWith(Path, ".wav")  -- .wav doesnt allow 3d flag for some reason
 
 		if Origin.wavWorkaround then
 			arguments = "noplay mono"
