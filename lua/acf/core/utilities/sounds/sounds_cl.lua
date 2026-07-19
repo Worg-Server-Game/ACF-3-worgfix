@@ -175,7 +175,7 @@ do -- Processing adjustable sounds (for example, engine noises)
 
 		Path = "sound/" .. Path
 		local arguments
-		Origin.wavWorkaround = string.EndsWith(Path, ".wav")  -- .wav doesnt allow 3d flag for some reason
+		Origin.wavWorkaround = string.EndsWith(Path, ".wav")  -- .wav doesnt allow 3d flag for some reason so i made a weird ass workaround
 
 		if Origin.wavWorkaround then
 			arguments = "noplay mono"
@@ -198,7 +198,7 @@ do -- Processing adjustable sounds (for example, engine noises)
 			else
 				channel:Set3DEnabled( true )
 				channel:SetPos(Origin:GetPos())
-				channel:Set3DFadeDistance(FadeMin, FadeMax)
+				channel:Set3DFadeDistance(Lerp(0.25, FadeMin, FadeMax), FadeMax)
 			end
 
 			channel:EnableLooping(true)
