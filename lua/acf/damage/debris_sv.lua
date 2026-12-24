@@ -23,18 +23,9 @@ local function SendQueue()
 	end
 end
 
-local DoNotDebris = {
-	primitive_shape = true,
-	primitive_staircase = true,
-	primitive_ladder = true,
-	primitive_airfoil = true,
-	primitive_rail_slider = true
-}
-
 local function DebrisNetter(Entity, Normal, Power, CanGib, Ignite)
 	if not ACF.GetServerBool("CreateDebris") then return end
 	if Queue[Entity] then return end
-	if DoNotDebris[Entity:GetClass()] then return end
 
 	if not next(Queue) then
 		timer.Create("ACF_DebrisQueue", 0, 1, SendQueue)
@@ -50,7 +41,7 @@ local function DebrisNetter(Entity, Normal, Power, CanGib, Ignite)
 	}
 end
 
-function ACF.KillChildProps(Entity, BlastPos, Energy, DoNotExplode)
+function ACF.KillChildProps(Entity, BlastPos, Energy, DoNotExplode, DmgInfo)
 	local Explosives = {}
 	local Children 	 = Contraption.GetAllChildren(Entity)
 	local Count		 = 0
@@ -117,7 +108,7 @@ end
 function ACF.HEKill(Entity, Normal, Energy, BlastPos, DmgInfo, DoNotExplode) -- blast pos is an optional world-pos input for flinging away children props more realistically
 	-- if it hasn't been processed yet, check for children
 	if not Entity.ACF_Killed then
-		ACF.KillChildProps(Entity, BlastPos or Entity:GetPos(), Energy, DoNotExplode)
+		ACF.KillChildProps(Entity, BlastPos or Entity:GetPos(), Energy, DoNotExplode, DmgInfo)
 	end
 
 	local Radius = Entity:BoundingRadius()
@@ -174,13 +165,42 @@ function ACF.HEKill(Entity, Normal, Energy, BlastPos, DmgInfo, DoNotExplode) -- 
 	return Debris
 end
 
+--- Kills every player seated in a contraption and HE-kills every entity in it, finished off with
+--- one explosion effect at Position.
+--- @param Contraption table
+--- @param Position vector|nil Explosion effect origin; skips the effect if nil
+--- @param Normal vector|nil Blast direction; thrown outwards from Position when nil
+--- @param Energy number Passed to ACF.HEKill for gib/debris force
+--- @param PlayEffect boolean|nil Whether to play the finishing explosion effect (default true)
+function ACF.DestroyContraption(Contraption, Position, Normal, Energy, PlayEffect)
+	local Attacker = Contraption.ACF_LastDamageAttacker
+	local Inflictor = Contraption.ACF_LastDamageInflictor
+
+	for Player in ACF.PlayersInContraptionIterator(Contraption) do
+		ACF.KillPlayer(Player, Attacker, Inflictor)
+	end
+
+	for Entity in pairs(Contraption.ents) do
+		local Dir = Normal
+
+		if not Dir and Position then Dir = (Entity:GetPos() - Position):GetNormalized() end
+		if not Dir or Dir:IsZero() then Dir = vector_up end -- No blast origin to work from, or the entity sits on it
+
+		ACF.HEKill(Entity, Dir, Energy, Position, nil, true)
+	end
+
+	if PlayEffect ~= false and Position then
+		ACF.Damage.explosionEffect(Position, Normal, 120)
+	end
+end
+
 function ACF.APKill(Entity, Normal, Power, DmgInfo, DoNotExplode)
 	if not IsValid(Entity) then return end
 
 	local Class = Entity:GetClass()
 	local CanBreak = (Class == "prop_physics") and (Entity:Health() > 0)
 
-	ACF.KillChildProps(Entity, Entity:GetPos(), Power, DoNotExplode) -- kill the children of this ent, instead of disappearing them from removing parent
+	ACF.KillChildProps(Entity, Entity:GetPos(), Power, DoNotExplode, DmgInfo) -- kill the children of this ent, instead of disappearing them from removing parent
 
 	if not CanBreak then DebrisNetter(Entity, Normal, Power, true, false) end -- if we can't break the prop into its own gibs, then use ACF's system
 

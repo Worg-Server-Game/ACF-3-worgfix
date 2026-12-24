@@ -369,6 +369,11 @@ do
         return TargetX, TargetY
     end
 
+    --- Top of the slot being rendered, in overlay space
+    function Overlay.GetSlotY()
+        return TotalY
+    end
+
     function Overlay.SimpleText(Text, Font, X, Y, Color, XAlign, YAlign)
         local W, H = Overlay.GetTextSize(Font, Text)
 
@@ -406,6 +411,11 @@ do
     function Overlay.DrawRect(X, Y, W, H, Color)
         Overlay.AppendSlotSize(W, H)
         return Overlay.CacheRenderCall(DrawRect, X, Y + TotalY, W, H, Color)
+    end
+
+    function Overlay.DrawRoundedBox(Radius, X, Y, W, H, Color)
+        Overlay.AppendSlotSize(W, H)
+        return Overlay.CacheRenderCall(draw.RoundedBox, Radius, X, Y + TotalY, W, H, Color)
     end
 
     function Overlay.DrawTexturedRect(X, Y, W, H, Color)
@@ -537,6 +547,33 @@ do
     end
 
 
+    --- The overlay's box behind its content, for anything else drawn in its style
+    function Overlay.DrawFrameBackground(BoxX, BoxY, BoxW, BoxH)
+        surface.SetDrawColor(COLOR_PRIMARY_BACKGROUND)
+        surface.DrawRect(BoxX, BoxY, BoxW, BoxH)
+    end
+
+    --- The overlay's border and drop shadow, drawn over the content
+    function Overlay.DrawFrameBorder(BoxX, BoxY, BoxW, BoxH)
+        local BORDER_SIZE = 2
+        surface.SetDrawColor(COLOR_BORDER_LIGHT_COLOR)
+        surface.DrawRect(BoxX, BoxY, BoxW, BORDER_SIZE)
+        surface.DrawRect(BoxX, BoxY, BORDER_SIZE, BoxH)
+        surface.SetDrawColor(COLOR_TERTIARY_COLOR)
+        surface.DrawRect(BoxX + BORDER_SIZE, BoxY + BoxH - BORDER_SIZE, BoxW - BORDER_SIZE, BORDER_SIZE)
+        surface.DrawRect(BoxX + BoxW - BORDER_SIZE, BoxY + BORDER_SIZE, BORDER_SIZE, BoxH - BORDER_SIZE)
+
+        -- This kinda sucks... todo
+        surface.DrawRect(BoxX + BORDER_SIZE - 1, BoxY + BoxH - 1, BoxW - BORDER_SIZE, 1)
+        surface.DrawRect(BoxX + BoxW - 1, BoxY + BORDER_SIZE - 1, 1, BoxH - BORDER_SIZE)
+
+        -- Draw a drop shadow
+        surface.SetDrawColor(COLOR_DROP_SHADOW)
+        local DROP_SHADOW_SIZE = 4
+        surface.DrawRect(BoxX + BoxW, BoxY + DROP_SHADOW_SIZE, DROP_SHADOW_SIZE, BoxH)
+        surface.DrawRect(BoxX + DROP_SHADOW_SIZE, BoxY + BoxH, BoxW - DROP_SHADOW_SIZE, DROP_SHADOW_SIZE)
+    end
+
     local Overlays = Overlay.ActiveOverlays or {}
     Overlay.ActiveOverlays = Overlays
 
@@ -577,15 +614,21 @@ do
             surface.SetAlphaMultiplier(math.ease.InSine(FadeInTime) * math.ease.OutCirc(1 - FadeOutTime))
         end
 
+        local HiddenSlots = Overlay.BeginPages(State, Target)
+
         for Idx, ElementSlot in State:IterateElementSlots() do
-            CurrentSlotIdx = Idx
-            local TypeIdx  = ElementSlot.Type
-            local Type     = Overlay.GetElementType(TypeIdx)
-            if Type.Render then
-                Type.Render(Target, ElementSlot)
+            if not HiddenSlots[Idx] then
+                CurrentSlotIdx = Idx
+                local TypeIdx  = ElementSlot.Type
+                local Type     = Overlay.GetElementType(TypeIdx)
+                if Type.Render then
+                    Type.Render(Target, ElementSlot)
+                end
+                Overlay.PushSlotSizeToTotal(Idx)
             end
-            Overlay.PushSlotSizeToTotal(Idx)
         end
+
+        if Overlay.RenderHelpFooter then Overlay.RenderHelpFooter() end
 
         local Clipping = DisableClipping(true)
         TotalW = TotalW + OVERALL_RECT_PADDING + HORIZONTAL_EXTERIOR_PADDING
@@ -597,19 +640,21 @@ do
         CanAccessOverlaySize = true
         -- Now that we have TotalW/TotalH, give elements a shot to resize and place things according to our current bounds.
         for Idx, ElementSlot in State:IterateElementSlots() do
-            CurrentSlotIdx = Idx
-            -- Reload slot state for post-render.
-            local SlotCache = Overlay.GetSlotDataCache(Idx)
-            TotalY     = SlotCache.Y
-            SlotW      = SlotCache.W
-            SlotH      = SlotCache.H
-            KeyWidth   = SlotCache.KeyWidth
-            ValueWidth = SlotCache.ValueWidth
-            -- Post render
-            local TypeIdx  = ElementSlot.Type
-            local Type     = Overlay.GetElementType(TypeIdx)
-            if Type.PostRender then
-                Type.PostRender(Target, ElementSlot)
+            if not HiddenSlots[Idx] then
+                CurrentSlotIdx = Idx
+                -- Reload slot state for post-render.
+                local SlotCache = Overlay.GetSlotDataCache(Idx)
+                TotalY     = SlotCache.Y
+                SlotW      = SlotCache.W
+                SlotH      = SlotCache.H
+                KeyWidth   = SlotCache.KeyWidth
+                ValueWidth = SlotCache.ValueWidth
+                -- Post render
+                local TypeIdx  = ElementSlot.Type
+                local Type     = Overlay.GetElementType(TypeIdx)
+                if Type.PostRender then
+                    Type.PostRender(Target, ElementSlot)
+                end
             end
         end
         TotalY = TotalH
@@ -648,11 +693,10 @@ do
         OverlayOffset:SetUnpacked(math.Round(TargetX), math.Round((TargetY - (TotalH / (2 / YScale))) + PER_SLOT_VERTICAL_PADDING), 0)
         OverlayMatrix:Translate(OverlayOffset)
         OverlayMatrix:Scale(OverlayScale)
+        Overlay.PlacePageArrows(XScale, YScale)
 
-        -- Draw background
-        surface.SetDrawColor(COLOR_PRIMARY_BACKGROUND)
         local BoxX, BoxY, BoxW, BoxH = TargetX - (TotalW / (2 / XScale)), TargetY - (TotalH / (2 / YScale)), TotalW * XScale, TotalH * YScale
-        surface.DrawRect(BoxX, BoxY, BoxW, BoxH)
+        Overlay.DrawFrameBackground(BoxX, BoxY, BoxW, BoxH)
 
         cam.PushModelMatrix(OverlayMatrix)
         -- Draw all cached calls.
@@ -662,23 +706,7 @@ do
         end
         cam.PopModelMatrix()
 
-        local BORDER_SIZE = 2
-        surface.SetDrawColor(COLOR_BORDER_LIGHT_COLOR)
-        surface.DrawRect(BoxX, BoxY, BoxW, BORDER_SIZE)
-        surface.DrawRect(BoxX, BoxY, BORDER_SIZE, BoxH)
-        surface.SetDrawColor(COLOR_TERTIARY_COLOR)
-        surface.DrawRect(BoxX + BORDER_SIZE, BoxY + BoxH - BORDER_SIZE, BoxW - BORDER_SIZE, BORDER_SIZE)
-        surface.DrawRect(BoxX + BoxW - BORDER_SIZE, BoxY + BORDER_SIZE, BORDER_SIZE, BoxH - BORDER_SIZE)
-
-        -- This kinda sucks... todo
-        surface.DrawRect(BoxX + BORDER_SIZE - 1, BoxY + BoxH - 1, BoxW - BORDER_SIZE, 1)
-        surface.DrawRect(BoxX + BoxW - 1, BoxY + BORDER_SIZE - 1, 1, BoxH - BORDER_SIZE)
-
-        -- Draw a drop shadow
-        surface.SetDrawColor(COLOR_DROP_SHADOW)
-        local DROP_SHADOW_SIZE = 4
-        surface.DrawRect(BoxX + BoxW, BoxY + DROP_SHADOW_SIZE, DROP_SHADOW_SIZE, BoxH)
-        surface.DrawRect(BoxX + DROP_SHADOW_SIZE, BoxY + BoxH, BoxW - DROP_SHADOW_SIZE, DROP_SHADOW_SIZE)
+        Overlay.DrawFrameBorder(BoxX, BoxY, BoxW, BoxH)
 
         DisableClipping(Clipping)
         surface.SetAlphaMultiplier(Alpha)
@@ -687,6 +715,9 @@ do
     end
 
     hook.Add("HUDPaint", "ACF_OverlayRender", function()
+        Overlay.ResetPageArrows()
+
+        if Overlay.UpdateHelpExpand then Overlay.UpdateHelpExpand() end
         if HideInfoBubble() then return end
         if not next(Overlays) then return end
         if not ShouldDraw then
@@ -750,6 +781,7 @@ function Overlay.BasicLabel(Slot, DataIndex, Color)
     end
     if X == 0 then Y = 0 end
     Overlay.AppendSlotSize(X, Y)
+    return X, Y
 end
 
 -- 1 is the primary mode. 2 is the secondary mode.

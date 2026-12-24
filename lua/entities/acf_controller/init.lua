@@ -16,17 +16,15 @@ include("shared.lua")
 AddCSLuaFile("modules_cl/overlay.lua")
 AddCSLuaFile("modules_cl/camera.lua")
 AddCSLuaFile("modules_cl/hud.lua")
+AddCSLuaFile("modules/defaults.lua") -- Read by the ponder proxy of the settings menu
 
 AddCSLuaFile("modules_sh/helpers_sh.lua")
+AddCSLuaFile("modules_sh/binds_sh.lua")
 
 -- Localizations
 local ACF = ACF
-local HookRun     = hook.Run
 local Utilities   = ACF.Utilities
-local WireIO      = Utilities.WireIO
 local Contraption = ACF.Contraption
-local Classes	= ACF.Classes
-local Entities   = Classes.Entities
 local MaxDistance  = ACF.LinkDistance * ACF.LinkDistance
 
 util.AddNetworkString("ACF_Controller_Links")	-- Relay links to client
@@ -37,10 +35,13 @@ util.AddNetworkString("ACF_Controller_Zoom")	-- Relay camera zooms
 util.AddNetworkString("ACF_Controller_Ammo")	-- Relay ammo counts
 util.AddNetworkString("ACF_Controller_Receivers")	-- Relay LWS/RWS data
 util.AddNetworkString("ACF_Controller_Radar")	-- Relay radar data
+util.AddNetworkString("ACF_Controller_Button")	-- Forward button presses and releases to the client, PlayerButtonDown/Up don't fire client side in singleplayer
+util.AddNetworkString("ACF_Controller_Action")	-- Receive rebound keyboard actions from the client
 
 local Clock = Utilities.Clock
 local Defaults = include("modules/defaults.lua")
 include("modules_sh/helpers_sh.lua")
+include("modules_sh/binds_sh.lua") -- Reads the helpers above, and must precede the modules that register bind handlers
 
 local ControllerLinkRegistry = {}
 function ACF.RegisterControllerLink(Class, Config)
@@ -66,12 +67,14 @@ ACF.ControllerKeyBindings = KEY_WIRE_BINDINGS
 
 local Inputs = {
 	"Filter (Filters out entities from the camera trace) [ARRAY]",
-	"FLIR (Enables/disables FLIR while in the baseplate seat)"
+	"FLIR (Enables/disables FLIR while in the baseplate seat)",
+	"ParkingBrake (Enables brakes and disables mobility when 1, releases brakes and re-enables mobility when 0)"
 }
 
 local ADDITIONAL_OUTPUTS = {
 	"HitPos (The position the driver is looking at) [VECTOR]",
 	"CamAng (The direction of the camera.) [ANGLE]",
+	"CamIndex (The currently active camera index)",
 	"IsTurretLocked (Whether the turret is locked or not.)",
 	"Active",
 	"Speed (Determined by selected unit)",
@@ -85,6 +88,9 @@ for _, Binding in ipairs(KEY_WIRE_BINDINGS) do
 	Outputs[#Outputs + 1] = Binding[2]
 end
 table.Add(Outputs, ADDITIONAL_OUTPUTS)
+
+ENT.ACF_StaticWireInputs  = Inputs
+ENT.ACF_StaticWireOutputs = Outputs
 
 local ModuleInits = {}
 local function RegisterServerModule(InitFn)
@@ -102,100 +108,53 @@ RegisterServerModule(include("modules/hud.lua"))
 RegisterServerModule(include("modules/overlay.lua"))
 
 do
-	local function VerifyData(Data)
-		if Data.AIOUseDefaults then
-			Data.AIODefaults = Defaults
+	-- Menu spawn requests the default network-var config; stash it for PostUpdate to apply.
+	function ENT.ACF_OnVerifyClientData(ClientData)
+		if ClientData.AIOUseDefaults then
+			ClientData.AIODefaults = Defaults
 		end
 	end
 
-	local function UpdateController(Entity, Data)
-		-- Update model info and physics
-		-- TODO: May need to change this depending on the dproperty stuff
-		Entity.ACF = Entity.ACF or {}
-		Entity.ACF.Model = "models/hunter/plates/plate025x025.mdl"
-		Entity:SetModel("models/hunter/plates/plate025x025.mdl")
-
-		Entity:PhysicsInit(SOLID_VPHYSICS)
-		Entity:SetMoveType(MOVETYPE_VPHYSICS)
-
-		for _, V in ipairs(Entity.DataStore) do Entity[V] = Data[V] end
-
-		Entity:SetNWString("WireName", "ACF All In One Controller") -- Set overlay wire entity name
-
-		ACF.Activate(Entity, true)
-
-		local PhysObj = Entity.ACF.PhysObj
-		if IsValid(PhysObj) then Contraption.SetMass(Entity, 1) end
+	function ENT.ACF_CheckSpawnLimit(Player)
+		return Player:CheckLimit("_acf_controller")
 	end
 
-	function ACF.MakeController(Player, Pos, Ang, Data)
-		VerifyData(Data)
+	function ENT:ACF_PreSpawn(Player)
+		self.ACF          = {}
+		self.Driver       = nil
+		self.Active       = false
+		self.KeyStates    = {}
+		self.ActionStates = {}
+		self.ActionLatches = {}
+		self.ActionMask   = 0
 
-		-- Creating the entity
-		if not Player:CheckLimit("_acf_controller") then return false end
+		self.ACF.Model = "models/hunter/plates/plate025x025.mdl"
+		self:SetModel("models/hunter/plates/plate025x025.mdl")
+		self:SetPlayer(Player)
 
-		local CanSpawn	= HookRun("ACF_PreSpawnEntity", "acf_controller", Player, Data)
-		if CanSpawn == false then return false end
-
-		local Entity = ents.Create("acf_controller")
-		if not IsValid(Entity) then return end
-
-		Entity:SetPlayer(Player)
-		Entity:SetAngles(Ang)
-		Entity:SetPos(Pos)
-		Entity:Spawn()
-
-		Player:AddCleanup("acf_controller", Entity)
-		Player:AddCount("_acf_controller", Entity)
-
-		Entity.Name = "ACF AIO Controller"
-		Entity.ShortName = "ACF AIO Controller"
-		Entity.EntType = "ACF AIO Controller"
-
-		Entity.Driver    = nil
-		Entity.Active    = false
-		Entity.KeyStates = {}
-
-		for _, Init in ipairs(ModuleInits) do Init(Entity) end
-
-		Entity.DataStore = Entities.GetArguments("acf_controller")
-
-		UpdateController(Entity, Data)
-
-		-- Finish setting up the entity
-		HookRun("ACF_OnSpawnEntity", "acf_controller", Entity, Data)
-
-		WireIO.SetupInputs(Entity, Inputs, Data)
-		WireIO.SetupOutputs(Entity, Outputs, Data)
-
-		if Data.AIODefaults then Entity:RestoreNetworkVars(Data.AIODefaults) end
-
-		ACF.AugmentedTimer(function(_) Entity:UpdateOverlay() end, function() return IsValid(Entity) end, nil, {MinTime = 1, MaxTime = 1})
-
-		return Entity
+		for _, Init in ipairs(ModuleInits) do Init(self) end
 	end
 
-	-- Bare minimum arguments to reconstruct an all-in-one controller
-	Entities.Register("acf_controller", ACF.MakeController)
+	function ENT:ACF_PostUpdateEntityData(ClientData)
+		self.ACF = self.ACF or {}
+		self.ACF.Model = "models/hunter/plates/plate025x025.mdl"
+		self:SetModel("models/hunter/plates/plate025x025.mdl")
 
-	function ENT:Update(Data)
-		-- Called when updating the entity
-		VerifyData(Data)
+		self:PhysicsInit(SOLID_VPHYSICS)
+		self:SetMoveType(MOVETYPE_VPHYSICS)
 
-		local CanUpdate, Reason = HookRun("ACF_PreUpdateEntity", "acf_controller", self, Data)
-		if CanUpdate == false then return CanUpdate, Reason end
+		self:ACF_SetEntityName("ACF All In One Controller")
 
-		HookRun("ACF_OnEntityLast", "acf_controller", self)
+		ACF.Activate(self, true)
 
-		ACF.SaveEntity(self)
+		local PhysObj = self.ACF.PhysObj
+		if IsValid(PhysObj) then Contraption.SetMass(self, 1) end
 
-		UpdateController(self, Data)
+		if ClientData and ClientData.AIODefaults then self:RestoreNetworkVars(ClientData.AIODefaults) end
+	end
 
-		ACF.RestoreEntity(self)
-
-		HookRun("ACF_OnUpdateEntity", "acf_controller", self, Data)
-
-		return true, "All-In-One Controller updated successfully!"
+	function ENT:ACF_PostSpawn()
+		ACF.AugmentedTimer(function(_) self:UpdateParentHint() self:RefreshDrivetrain() self:UpdateDrivetrainHints() self:UpdateOverlay() end, function() return IsValid(self) end, nil, {MinTime = 1, MaxTime = 1})
 	end
 
 	function ENT:ACF_PostMenuSpawn()
@@ -237,6 +196,11 @@ do
 			Controller.UseWireFLIR = Value ~= 0
 			Controller:FLIR_OnChange(Value ~= 0)
 		end)
+
+		ACF.AddInputAction("acf_controller", "ParkingBrake", function(Controller, Value)
+			if Value == nil or not isnumber(Value) then return end
+			Controller:SetWireParkingBrake(Controller:GetTable(), Value ~= 0)
+		end)
 	end
 end
 
@@ -261,11 +225,13 @@ for Class, Data in pairs(ControllerLinkRegistry) do
 	-- Register the link/unlink functions for each class
 	ACF.RegisterClassLink("acf_controller", Class, function(Controller, Target)
 		if Controller:GetPos():DistToSqr(Target:GetPos()) > MaxDistance then return false, "The controller is too far from this entity." end
-		if Single and IsValid(Controller[Field]) then return false, "This controller is already linked to another entity of this type." end
-		if not Single and Controller[Field][Target] then return false, "This controller is already linked to this entity." end
+		local Linked = Controller:ACF_GetUserVar(Field)
 
-		if Single then Controller[Field] = Target
-		else Controller[Field][Target] = true end
+		if Single and IsValid(Linked) then return false, "This controller is already linked to another entity of this type." end
+		if not Single and Linked[Target] then return false, "This controller is already linked to this entity." end
+
+		if Single then Controller:ACF_SetUserVar(Field, Target)
+		else Linked[Target] = true end
 
 		if PreLink then
 			local PreLinkResult, PreLinkMsg = PreLink(Controller, Target)
@@ -283,11 +249,13 @@ for Class, Data in pairs(ControllerLinkRegistry) do
 	end)
 
 	ACF.RegisterClassUnlink("acf_controller", Class, function(Controller, Target)
-		if Single and Controller[Field] ~= Target then return false, "This controller is not linked to this entity." end
-		if not Single and not Controller[Field][Target] then return false, "This controller is not linked to this entity." end
+		local Linked = Controller:ACF_GetUserVar(Field)
 
-		if Single then Controller[Field] = nil
-		else Controller[Field][Target] = nil end
+		if Single and Linked ~= Target then return false, "This controller is not linked to this entity." end
+		if not Single and not Linked[Target] then return false, "This controller is not linked to this entity." end
+
+		if Single then Controller:ACF_SetUserVar(Field, nil)
+		else Linked[Target] = nil end
 
 		if OnUnlinked then OnUnlinked(Controller, Target) end
 
@@ -314,6 +282,8 @@ do
 		-- Process cameras
 		local _, _, HitPos = self:ProcessCameras(SelfTbl)
 
+		if iters % 4 == 0 then self:RegroupWeapons() end
+
 		-- Aim turrets
 		if iters % 4 == 0 then self:ProcessTurrets(SelfTbl, HitPos) end
 
@@ -338,6 +308,7 @@ do
 		if iters % 7 == 0 then self:ProcessHUDs(SelfTbl) end
 
 		if iters % SelfTbl.RadarUpdateRate == 0 then self:ProcessRadars(SelfTbl) end
+		self:ProcessRadarSlaving(SelfTbl)
 
 		SelfTbl.iters = iters + 1
 		self:UpdateOverlay()
@@ -349,73 +320,24 @@ end
 
 -- Adv Dupe 2 Related
 do
-	-- Hopefully we can improve this when the codebase is refactored.
+	local EntityVars = {"Gun1", "Gun2", "Gun3", "Cam1Parent", "Cam2Parent", "Cam3Parent"}
+
 	function ENT:PreEntityCopy()
-		for _, Data in pairs(ControllerLinkRegistry) do
-			local Field = Data.Field
-			if Data.Single then
-				if IsValid(self[Field]) then
-					duplicator.StoreEntityModifier(self, Field, {self[Field]:EntIndex()})
-				end
-			else
-				if next(self[Field]) then
-					local Entities = {}
-					for Ent in pairs(self[Field]) do Entities[#Entities + 1] = Ent:EntIndex() end
-					duplicator.StoreEntityModifier(self, Field, Entities)
-				end
-			end
+		local UserData = self.ACF_UserData
+		if not UserData then return end
+
+		for _, Name in ipairs(EntityVars) do
+			local Target = self["Get" .. Name](self)
+
+			UserData[Name] = IsValid(Target) and Target:EntIndex() or -1
 		end
-
-		-- Handle camera entity selection
-		local Parent1 = IsValid(self:GetCam1Parent()) and self:GetCam1Parent():EntIndex() or 0
-		local Parent2 = IsValid(self:GetCam2Parent()) and self:GetCam2Parent():EntIndex() or 0
-		local Parent3 = IsValid(self:GetCam3Parent()) and self:GetCam3Parent():EntIndex() or 0
-		duplicator.StoreEntityModifier(self, "CamParents", {Parent1, Parent2, Parent3})
-
-		-- Wire dupe info
-		self.BaseClass.PreEntityCopy(self)
 	end
 
-	function ENT:PostEntityPaste(Player, Ent, CreatedEntities)
-		local EntMods = Ent.EntityMods
+	function ENT:PostEntityPaste(_, Ent)
+		local UserData = ACF.DupeTable(Ent.ACF_UserData)
 
-		for _, Data in pairs(ControllerLinkRegistry) do
-			local Field = Data.Field
-			if EntMods[Field] then
-				if Data.Single then
-					local Target = CreatedEntities[EntMods[Field][1]]
-					if IsValid(Target) then self:Link(Target) end
-				else
-					for _, EntID in pairs(EntMods[Field]) do self:Link(CreatedEntities[EntID]) end
-				end
-				EntMods[Field] = nil
-			end
+		for _, Name in ipairs(EntityVars) do
+			if UserData[Name] ~= nil then self["Set" .. Name](self, self:ACF_GetUserVar(Name)) end
 		end
-
-		-- Handle camera parent entities
-		if EntMods.CamParents then
-			self:SetCam1Parent(CreatedEntities[EntMods.CamParents[1]])
-			self:SetCam2Parent(CreatedEntities[EntMods.CamParents[2]])
-			self:SetCam3Parent(CreatedEntities[EntMods.CamParents[3]])
-			EntMods.CamParents = nil
-		end
-
-		--Wire dupe info
-		self.BaseClass.PostEntityPaste(self, Player, Ent, CreatedEntities)
-	end
-
-	function ENT:OnRemove()
-		HookRun("ACF_OnEntityLast", "acf_controller", self)
-
-		for _, Data in pairs(ControllerLinkRegistry) do
-			local Field = Data.Field
-			if Data.Single then
-				if IsValid(self[Field]) then self:Unlink(self[Field]) end
-			else
-				for Ent in pairs(self[Field]) do self:Unlink(Ent) end
-			end
-		end
-
-		WireLib.Remove(self)
 	end
 end

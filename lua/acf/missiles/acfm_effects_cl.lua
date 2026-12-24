@@ -3,7 +3,7 @@ local Clock = ACF.Utilities.Clock
 
 local Overrides =
 {
-	FLR = function(Effect, Bullet)
+	["ACF.Ammunition.FLR"] = function(Effect, Bullet)
 		local Position = Bullet.SimPos
 
 		if math.abs(Position.x) > 16000 or math.abs(Position.y) > 16000 or Position.z < -16000 then
@@ -17,8 +17,9 @@ local Overrides =
 			Effect:SetAngles(Bullet.SimFlight:Angle())
 		end
 
-		if IsValid(Bullet.Tracer) then
-			Bullet.Tracer:Finish()
+		if Bullet.Tracer and Bullet.Tracer:IsValid() then
+			Bullet.Tracer:StopEmissionAndDestroyImmediately()
+			Bullet.Tracer = nil
 		end
 
 		local Time = Clock.CurTime

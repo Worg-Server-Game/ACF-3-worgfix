@@ -1,6 +1,52 @@
 local ACF = ACF
 local Notify = ACF.Utilities.Notify
 
+-- Anything can be in a dupe file
+function ACF.DupeTable(Value)
+	return istable(Value) and Value or {}
+end
+
+do -- Combat state
+	local CombatTimeout = 30 / engine.TickInterval() -- 30 seconds
+
+	--- Whether an entity's contraption has fired a weapon or taken prop damage recently.
+	--- Shared by anything that should pause while a vehicle is actively fighting (crew health
+	--- regen, supply crate resupplying).
+	--- @param Entity table Any entity belonging to the contraption to check
+	function ACF.IsContraptionInCombat(Entity)
+		local Contraption = Entity:CFW_GetContraption()
+		return Contraption and Contraption.InCombat and (engine.TickCount() - Contraption.InCombat) < CombatTimeout
+	end
+end
+
+do -- Primitives
+	--- Primitives keep the combine bomb's physics until their shape is built, so traces should skip them until then.
+	--- @param Entity entity
+	--- @return boolean # Whether the entity is a primitive with a rebuild pending or in progress
+	function ACF.IsPrimitivePending(Entity)
+		local Primitive = Entity.primitive
+		if not istable(Primitive) then return false end
+
+		return Primitive.init ~= nil or Primitive.thread ~= nil
+	end
+end
+
+do
+	--- Whether Other is part of Entity's contraption or owned by the same player.
+	--- Clipping checks ignore anything else.
+	--- @param Entity entity
+	--- @param Other entity
+	--- @return boolean
+	function ACF.SharesContraptionOrOwner(Entity, Other)
+		local Contraption = Entity:CFW_GetContraption()
+		if Contraption and Other:CFW_GetContraption() == Contraption then return true end
+
+		local Owner = Entity:CPPIGetOwner()
+
+		return IsValid(Owner) and Other:CPPIGetOwner() == Owner
+	end
+end
+
 -- 16 Segments font created by ThorType
 -- Huge thanks to LiddulBOFH to help me get it working
 -- Source: https://www.dafont.com/16-segments.font
@@ -295,17 +341,26 @@ do -- Entity linking
 	--- @param Entity table The entity to check
 	--- @param VarName string The field of the entity that stores link sources (e.g. "Entity.FuelTanks" for engines)
 	--- @param SingleEntry boolean | nil Whether the entity supports a single source link or multiple
+	--- @param IsUserVar boolean | nil Whether the links are stored in ACF_LiveData instead of the entity table
 	--- @return table<table, true> # A table whose keys are the link source entities and whose values are all true
-	local function GetEntityLinks(Entity, VarName, SingleEntry)
-		if not Entity[VarName] then return {} end
+	local function GetEntityLinks(Entity, VarName, SingleEntry, IsUserVar)
+		local Links
+
+		if IsUserVar then
+			Links = Entity:ACF_GetUserVar(VarName)
+		else
+			Links = Entity[VarName]
+		end
+
+		if not Links then return {} end
 
 		if SingleEntry then
-			return { [Entity[VarName]] = true }
+			return { [Links] = true }
 		end
 
 		local Result = {}
 
-		for K in pairs(Entity[VarName]) do
+		for K in pairs(Links) do
 			Result[K] = true
 		end
 
@@ -319,18 +374,19 @@ do -- Entity linking
 	--- @param Class string The name of the class
 	--- @param VarName string The field referencing one of the class's link source(s)
 	--- @param SingleEntry boolean | nil Whether the entity supports a single source link or multiple
-	function ACF.RegisterLinkSource(Class, VarName, SingleEntry)
+	--- @param IsUserVar boolean | nil Whether the links are stored in ACF_LiveData instead of the entity table
+	function ACF.RegisterLinkSource(Class, VarName, SingleEntry, IsUserVar)
 		local Data = EntityLink[Class]
 
 		if not Data then
 			EntityLink[Class] = {
 				[VarName] = function(Entity)
-					return GetEntityLinks(Entity, VarName, SingleEntry)
+					return GetEntityLinks(Entity, VarName, SingleEntry, IsUserVar)
 				end
 			}
 		else
 			Data[VarName] = function(Entity)
-				return GetEntityLinks(Entity, VarName, SingleEntry)
+				return GetEntityLinks(Entity, VarName, SingleEntry, IsUserVar)
 			end
 		end
 	end
@@ -477,7 +533,7 @@ do -- Entity linking
 			if not ExpectFn then
 				return true, nil, false
 			else
-				return false, ExpectFn:format(SourceClass, TargetClass)
+				return false, ExpectFn:format(Source:GetClass(), Target:GetClass())
 			end
 		end
 
@@ -658,6 +714,70 @@ do -- Entity linking
 		local LinkData = ACF.InitLink(Class1, Class2)
 		LinkData.ChipDelay = ChipDelay
 	end
+end
+
+do -- Wheel torque axes
+	local function StoreAxis(Wheel, Axis, Sign)
+		Wheel.ACF_TorqueAxis = Axis
+		Wheel.ACF_TorqueSign = Axis and (Sign == -1 and -1 or 1) or nil
+
+		-- The tool's link preview reads these client-side
+		Wheel:SetNWInt("ACF_TorqueAxis", Axis or 0)
+		Wheel:SetNWInt("ACF_TorqueSign", Wheel.ACF_TorqueSign or 1)
+	end
+
+	-- Wheel.ACF_TorqueAxis (1-3 for local X/Y/Z) overrides snapping the gearbox's right, which all its wheels share
+	function ACF.UpdateWheelAxes(Wheel)
+		local Phys = Wheel:GetPhysicsObject()
+
+		if not IsValid(Phys) or not Wheel.ACF_Gearboxes then return end
+
+		local Axis = Wheel.ACF_TorqueAxis
+
+		if not Axis then
+			local Sum, First = Vector()
+
+			for Box in pairs(Wheel.ACF_Gearboxes) do
+				Sum   = Sum + Box:GetRight()
+				First = First or Box
+			end
+
+			if not First then return end
+			if Sum:IsZero() then Sum = First:GetRight() end -- Gearboxes facing opposite ways cancel out
+
+			Axis = ACF.GetWheelAxis(Wheel, Sum)
+		end
+
+		Axis = ACF.WheelAxes[Axis]
+
+		local World = Phys:LocalToWorldVector(Axis)
+
+		for Box, Link in pairs(Wheel.ACF_Gearboxes) do
+			-- Signed per gearbox so positive torque rolls the same way whichever way the wheel faces
+			Link:SetAxis(Axis * ACF.GetAxisSign(World, Box:GetRight(), Wheel.ACF_TorqueAxis and Wheel.ACF_TorqueSign))
+		end
+	end
+
+	--- Defines (1-3, Sign +-1) or clears (nil) a wheel's torque axis and reapplies it to its links.
+	function ACF.SetWheelTorqueAxis(Wheel, Axis, Sign)
+		StoreAxis(Wheel, Axis, Sign)
+
+		if Axis then
+			duplicator.StoreEntityModifier(Wheel, "ACF_TorqueAxis", { Axis = Axis, Sign = Wheel.ACF_TorqueSign })
+		else
+			duplicator.ClearEntityModifier(Wheel, "ACF_TorqueAxis")
+		end
+
+		ACF.UpdateWheelAxes(Wheel)
+	end
+
+	-- A paste can run this before or after the gearboxes relink, so links built first get redone
+	duplicator.RegisterEntityModifier("ACF_TorqueAxis", function(_, Wheel, Data)
+		if not IsValid(Wheel) or not istable(Data) or not ACF.WheelAxes[Data.Axis] then return end
+
+		StoreAxis(Wheel, Data.Axis, Data.Sign)
+		ACF.UpdateWheelAxes(Wheel)
+	end)
 end
 
 do -- Entity inputs
@@ -992,12 +1112,11 @@ do
 	end
 
 	function ACF.EnforceBaseplateType(Entity, AllowedType)
-		AllowedType = ACF.Classes.BaseplateTypes.Get(AllowedType)
 		local Baseplate = ACF.GetEntityBaseplate(Entity)
 		if IsValid(Baseplate) then
-			local Type = Baseplate:ACF_GetUserVar("BaseplateType")
+			local Type = Baseplate:ACF_GetUserVar("BaseplateType"):GetType()
 			if Type ~= AllowedType then
-				Notify.WarningToPlayer(Entity:CPPIGetOwner(), string.format("%s was removed due to being on an invalid baseplate type", tostring(Entity)), string.format("Got %s, expected %s", Type and Type.ID or "none", AllowedType.ID))
+				Notify.WarningToPlayer(Entity:CPPIGetOwner(), string.format("%s was removed due to being on an invalid baseplate type", tostring(Entity)), string.format("Got %s, expected %s", ACF.Classes.GetTypeName(Type), AllowedType))
 				Entity:Remove()
 				return
 			end

@@ -12,155 +12,86 @@ local Utilities		= ACF.Utilities
 local Debug			= ACF.Debug
 local Sounds		= Utilities.Sounds
 local Clock			= Utilities.Clock
-local HookRun		= hook.Run
+
+local DefaultType = "ACF.Turrets.Computer.Direct"
 
 do	-- Spawn and Update funcs
-	local WireIO	= Utilities.WireIO
-	local Entities	= Classes.Entities
-	local Turrets	= Classes.Turrets
+	-- Appends the selected computer's item-specific wire IO (e.g. the direct
+	-- computer's superelevation in/output). Re-run from ACF_PostUpdateEntityData
+	-- once the item is known, since the generated wire setup runs pre-deserialize.
+	function ENT:ACF_SetupWireIO(Inputs, Outputs)
+		local Computer = self:ACF_GetUserVar("Computer")
+		if not Computer then return end
 
-	local Inputs	= {
-		"Calculate (Starts the simulation, continues calculating if capable while enabled.)",
-		"Position (The position to calculate a trajectory for.) [VECTOR]",
-		"Velocity (The relative velocity to include in the calculation.) [VECTOR]",
-	}
-
-	local Outputs	= {
-		"Angle (Angle the gun should point in to hit the target) [ANGLE]",
-		"Flight Time (The estimated time of arrival for the current round to hit the target.)",
-		"Status (The current status of the computer) [STRING]",
-		"Entity (The computer itself.) [ENTITY]"
-	}
-
-	local function VerifyData(Data)
-		if not Data.Computer then Data.Computer = Data.Id end
-
-		local Class = Classes.GetGroup(Turrets, Data.Computer)
-
-		if not Class then
-			Class = Turrets.Get("4-Computer")
-
-			Data.Destiny		= "Computers"
-			Data.Computer		= "DIR-BalComp"
-		end
-
-		local Computer = Turrets.GetItem(Class.ID, Data.Computer)
-
-		if not Computer then
-			Computer = Turrets.GetItem(Class.ID, "DIR-BalComp")
-		end
-
-		Data.ID		= Computer.ID
+		if Computer.SetupInputs  then Computer.SetupInputs(self, Inputs) end
+		if Computer.SetupOutputs then Computer.SetupOutputs(self, Outputs) end
 	end
 
-	------------------
+	function ENT.ACF_CheckSpawnLimit(Player)
+		return Player:CheckLimit("_acf_turret")
+	end
 
-	local function UpdateComputer(Entity, Data, Class, Computer)
-		Entity.Name			= Computer.Name
-		Entity.ShortName	= Computer.ID
-		Entity.EntType		= Class.Name
-		Entity.ClassData	= Class
-		Entity.Class		= Class.ID
-		Entity.Computer		= Data.Computer
-		Entity.Active		= true
-
-		Entity.ComputerInfo	= Computer.ComputerInfo
-		Entity.Status		= "Ready"
-
-		Entity:HaltSimulation()
-
-		Entity.NextRun		= Clock.CurTime
-
-		WireIO.SetupInputs(Entity, Inputs, Data, Class, Computer)
-		WireIO.SetupOutputs(Entity, Outputs, Data, Class, Computer)
-
-		Entity:SetNWString("WireName", "ACF " .. Entity.Name)
-		Entity:SetNWString("Class", Entity.Class)
-
-		for _, v in ipairs(Entity.DataStore) do
-			Entity[v] = Data[v]
+	function ENT:ACF_PostSpawn(Player)
+		if IsValid(Player) then
+			Player:AddCount("_acf_turret", self)
 		end
 
-		ACF.Activate(Entity, true)
-
-		Entity.DamageScale	= math.max((Entity.ACF.Health / (Entity.ACF.MaxHealth * 0.75)) - 0.25 / 0.75, 0)
-
-		local Mass = Computer.Mass
-		Contraption.SetMass(Entity, Mass)
+		ACF.Hints.Set(self, "turret_computer_no_gun", true)
 	end
 
-	function ACF.MakeBallisticComputer(Player, Pos, Angle, Data)
-		VerifyData(Data)
+	function ENT:ACF_PreSpawn(_, _, _, Data)
+		self.ACF = {}
 
-		local Class = Classes.GetGroup(Turrets, Data.Computer)
-		local Limit	= Class.LimitConVar.Name
+		local Sel   = Data and Data.Computer
+		local Class = Classes.GetTypeByName(Sel and Sel.Type or DefaultType) or Classes.GetTypeByName(DefaultType)
 
-		if not Player:CheckLimit(Limit) then return end
-
-		local Computer	= Turrets.GetItem(Class.ID, Data.Computer)
-
-		local CanSpawn	= HookRun("ACF_PreSpawnEntity", "acf_turret_computer", Player, Data, Class, Computer)
-
-		if CanSpawn == false then return end
-
-		local Entity = ents.Create("acf_turret_computer")
-
-		if not IsValid(Entity) then return end
-
-		Player:AddCleanup(Class.Cleanup, Entity)
-		Player:AddCount(Limit, Entity)
-
-		Entity.ACF				= {}
-
-		Contraption.SetModel(Entity, Computer.Model)
-
-		Entity:SetAngles(Angle)
-		Entity:SetPos(Pos)
-		Entity:Spawn()
-
-		Entity.DataStore		= Entities.GetArguments("acf_turret_computer")
-
-		UpdateComputer(Entity, Data, Class, Computer)
-
-		HookRun("ACF_OnSpawnEntity", "acf_turret_computer", Entity, Data, Class, Computer)
-
-		return Entity
+		Contraption.SetModel(self, Class.Model)
 	end
 
-	Entities.Register("acf_turret_computer", ACF.MakeBallisticComputer, "Computer")
+	function ENT:ACF_PostUpdateEntityData()
+		local Computer = self:ACF_GetUserVar("Computer")
+		local Class    = Computer:GetType()
+		local Group    = Classes.GetBaseClass(Class)
 
-	function ENT:Update(Data)
-		VerifyData(Data)
+		Contraption.SetModel(self, Computer.Model)
 
-		local Class = Classes.GetGroup(Turrets, Data.Computer)
-		local Computer	= Turrets.GetItem(Class.ID, Data.Computer)
-		local OldClass	= self.ClassData
+		self:PhysicsInit(SOLID_VPHYSICS)
+		self:SetMoveType(MOVETYPE_VPHYSICS)
 
-		local CanUpdate, Reason	= HookRun("ACF_PreUpdateEntity", "acf_turret_computer", self, Data, Class, Computer)
+		self.Name         = Computer.Name
+		self.ShortName    = Computer.ID
+		self.EntType      = Group.Name
+		self.Class        = Group.ID
+		self.Computer     = Computer.ID
+		self.Active       = true
 
-		if CanUpdate == false then return CanUpdate, Reason end
+		self.ComputerInfo = Computer.ComputerInfo
+		self.Status       = "Ready"
 
-		HookRun("ACF_OnEntityLast", "acf_turret_computer", self, OldClass)
+		self:HaltSimulation()
 
-		ACF.SaveEntity(self)
+		self.NextRun      = Clock.CurTime
 
-		UpdateComputer(self, Data, Class, Computer)
+		self:ACF_SetEntityName("ACF " .. self.Name)
+		self:SetNWString("Class", self.Class)
 
-		ACF.RestoreEntity(self)
+		-- ACF.Activate(self, true) is invoked automatically by ACF_UpdateEntityData after this.
 
-		HookRun("ACF_OnUpdateEntity", "acf_turret_computer", self, Data, Class, Computer)
+		local Health    = self.ACF.Health
+		local MaxHealth = self.ACF.MaxHealth
+		self.DamageScale = (Health and MaxHealth) and math.max((Health / (MaxHealth * 0.75)) - 0.25 / 0.75, 0) or 1
 
-		return true, "Computer updated successfully!"
+		Contraption.SetMass(self, Computer.Mass)
 	end
 end
 
 do	-- Metamethods and other important stuff
 	do	-- Overlay stuff
 		function ENT:ACF_UpdateOverlayState(State)
-			if IsValid(self.Gun) then
-				State:AddKeyValue("Linked to", tostring(self.Gun))
-			else
-				State:AddError("Not linked to a gun!")
+			local Gun = self:ACF_GetUserVar("Gun")
+
+			if IsValid(Gun) then
+				State:AddKeyValue("Linked to", tostring(Gun))
 			end
 
 			if self.Status then
@@ -172,14 +103,21 @@ do	-- Metamethods and other important stuff
 	end
 
 	do	-- Link/unlink
-		ACF.RegisterLinkSource("acf_turret_computer", "Guns")
+		ACF.RegisterLinkSource("acf_turret_computer", "Gun", true, true)
 
 		-- Gun links
 
 		ACF.RegisterClassLink("acf_turret_computer", "acf_gun", function(This, Gun)
-			if IsValid(This.Gun) then return false, "This computer already has a gun linked!" end
+			if IsValid(This:ACF_GetUserVar("Gun")) then return false, "This computer already has a gun linked!" end
 
-			This.Gun	= Gun
+			This:ACF_SetUserVar("Gun", Gun)
+
+			-- Removing the gun does not unlink it on its own
+			Gun:CallOnRemove("ACF_TurretComputer" .. This:EntIndex(), function()
+				if IsValid(This) and This:ACF_GetUserVar("Gun") == Gun then This:Unlink(Gun) end
+			end)
+
+			ACF.Hints.Set(This, "turret_computer_no_gun", false)
 
 			This:UpdateOverlay(true)
 
@@ -187,10 +125,16 @@ do	-- Metamethods and other important stuff
 		end)
 
 		ACF.RegisterClassUnlink("acf_turret_computer", "acf_gun", function(This, Gun)
-			if not IsValid(This.Gun) then return false, "This computer doesn't have a gun linked!" end
-			if This.Gun ~= Gun then return false, "This computer isn't linked to this gun!" end
+			local Linked = This:ACF_GetUserVar("Gun")
 
-			This.Gun	= nil
+			if not IsValid(Linked) then return false, "This computer doesn't have a gun linked!" end
+			if Linked ~= Gun then return false, "This computer isn't linked to this gun!" end
+
+			This:ACF_SetUserVar("Gun", nil)
+
+			Gun:RemoveCallOnRemove("ACF_TurretComputer" .. This:EntIndex())
+
+			ACF.Hints.Set(This, "turret_computer_no_gun", true)
 
 			This:UpdateOverlay(true)
 
@@ -224,12 +168,12 @@ do	-- Metamethods and other important stuff
 		-- Starts fresh simulation with fresh data
 		function ENT:StartSimulation(OneShot)
 			if Clock.CurTime < self.NextRun then return end
-			if not IsValid(self.Gun) then return end
+			local Gun = self:ACF_GetUserVar("Gun")
+			if not IsValid(Gun) then return end
 
-			local Gun = self.Gun
 			local BD = Gun.BulletData
 
-			if BD.Type == "Empty" then return end
+			if BD.AmmoType == "Empty" then return end
 
 			self.Status = "Calculating..."
 
@@ -248,7 +192,10 @@ do	-- Metamethods and other important stuff
 
 			StartAngle:Normalize()
 
-			Debug.Line(Gun:LocalToWorld(Gun.Muzzle), Gun:LocalToWorld(Gun.Muzzle) + StartAngle:Forward() * 32, 3, Color(255, 0, 0), true)
+			if Debug.SetDeveloperLevel(2) then
+				Debug.SetTarget(self:CPPIGetOwner())
+				Debug.Line(Gun:LocalToWorld(Gun.Muzzle), Gun:LocalToWorld(Gun.Muzzle) + StartAngle:Forward() * 32, 3, Color(255, 0, 0), true)
+			end
 
 			self.SimData	= {
 				MuzzleVel		= BD.MuzzleVel,
@@ -309,9 +256,9 @@ do	-- Metamethods and other important stuff
 
 					WireLib.TriggerOutput(self, "Angle", Sim.StartAngle)
 
-					if self.ComputerInfo.Constant and tobool(self.Inputs["Calculate"].Value) and IsValid(self.Gun) then
-						local Gun = self.Gun
+					local Gun = self:ACF_GetUserVar("Gun")
 
+					if self.ComputerInfo.Constant and tobool(self.Inputs["Calculate"].Value) and IsValid(Gun) then
 						Sim.AdjustedTargetPos = Sim.TargetPos + (Sim.RelativeVel * (ElapsedTime + Sim.FlightTime))
 
 						Sim.StartPos				= Gun:LocalToWorld(Gun.Muzzle)
@@ -365,7 +312,10 @@ do	-- Metamethods and other important stuff
 					self.SimData.StartAngle		= StartAngle
 					self.SimData.Flight			= StartAngle:Forward() * Sim.MuzzleVel * ACF.MeterToInch
 
-					Debug.Cross(Sim.StartPos + LocalPosition, 3, 5, Color(0, 0, 255), true)
+					if Debug.SetDeveloperLevel(2) then
+						Debug.SetTarget(self:CPPIGetOwner())
+						Debug.Cross(Sim.StartPos + LocalPosition, 3, 5, Color(0, 0, 255), true)
+					end
 
 					self.SimData.Pos			= Vector()
 
@@ -401,7 +351,10 @@ do	-- Metamethods and other important stuff
 					local ErrorDir2D	= ((Sim.TargetPos - (Sim.StartPos + Sim.Pos)) * Vector(1, 1, 0)):GetNormalized()
 					local ErrorDist		= (Sim.StartPos + Sim.Pos):Distance2D(Sim.TargetPos)
 
-					Debug.Line(Sim.StartPos + Sim.Pos, (Sim.StartPos + Sim.Pos) + ErrorDir2D * ErrorDist, 3, Color(255, 0, 0), true)
+					if Debug.SetDeveloperLevel(2) then
+						Debug.SetTarget(self:CPPIGetOwner())
+						Debug.Line(Sim.StartPos + Sim.Pos, (Sim.StartPos + Sim.Pos) + ErrorDir2D * ErrorDist, 3, Color(255, 0, 0), true)
+					end
 
 					local LocalPosition = (Sim.AdjustedTargetPos - Sim.StartPos)
 
@@ -416,7 +369,10 @@ do	-- Metamethods and other important stuff
 					self.SimData.StartAngle		= StartAngle
 					self.SimData.Flight			= StartAngle:Forward() * Sim.MuzzleVel * ACF.MeterToInch
 
-					Debug.Cross(Sim.StartPos + LocalPosition, 3, 5, Color(0, 0, 255), true)
+					if Debug.SetDeveloperLevel(2) then
+						Debug.SetTarget(self:CPPIGetOwner())
+						Debug.Cross(Sim.StartPos + LocalPosition, 3, 5, Color(0, 0, 255), true)
+					end
 
 					self.SimData.Pos			= Vector()
 
@@ -468,7 +424,10 @@ do	-- Metamethods and other important stuff
 
 			Sim.TotalTime		= Sim.TotalTime + DeltaTime
 
-			Debug.Line(Sim.StartPos + Sim.Pos, Sim.StartPos + Sim.NextPos, 5, ColorRand(false), true)
+			if Debug.SetDeveloperLevel(2) then
+				Debug.SetTarget(self:CPPIGetOwner())
+				Debug.Line(Sim.StartPos + Sim.Pos, Sim.StartPos + Sim.NextPos, 5, ColorRand(false), true)
+			end
 
 			local Dir = (Sim.NextPos - Sim.Pos):GetNormalized()
 
@@ -481,19 +440,28 @@ do	-- Metamethods and other important stuff
 					local Ratio = (Sim.Pos:Distance(Point)) / FlightDistance
 					Sim.FlightTime	= Sim.FlightTime + (DeltaTime * Ratio)
 
-					Debug.Line(Sim.StartPos + Sim.Pos, Sim.StartPos + Sim.NextPos, 8, Color(0, 255, 0), true)
-					Debug.Cross(Sim.StartPos + Sim.Pos, 15, 8, Color(255, 0, 0), true)
+					if Debug.SetDeveloperLevel(2) then
+						Debug.SetTarget(self:CPPIGetOwner())
+						Debug.Line(Sim.StartPos + Sim.Pos, Sim.StartPos + Sim.NextPos, 8, Color(0, 255, 0), true)
+						Debug.Cross(Sim.StartPos + Sim.Pos, 15, 8, Color(255, 0, 0), true)
+					end
 
 					Sim.Pos		= Point
 
 					Sim.FlightDistance = Sim.FlightDistance + (FlightDistance * Ratio)
 
-					Debug.Cross(Sim.StartPos + Point, 15, 8, Color(255, 255, 255), true)
-					Debug.Cross(Sim.StartPos + Sim.NextPos, 15, 8, Color(0, 255, 0), true)
+					if Debug.SetDeveloperLevel(2) then
+						Debug.SetTarget(self:CPPIGetOwner())
+						Debug.Cross(Sim.StartPos + Point, 15, 8, Color(255, 255, 255), true)
+						Debug.Cross(Sim.StartPos + Sim.NextPos, 15, 8, Color(0, 255, 0), true)
+					end
 
 					return self:AdjustSimulation()
 				elseif Dir:Dot((Point - Sim.Pos):GetNormalized()) < 0 then
-					Debug.Cross(Sim.StartPos + Sim.Pos, 30, 8, Color(255, 0, 0), true)
+					if Debug.SetDeveloperLevel(2) then
+						Debug.SetTarget(self:CPPIGetOwner())
+						Debug.Cross(Sim.StartPos + Sim.Pos, 30, 8, Color(255, 0, 0), true)
+					end
 
 					return self:AdjustSimulation()
 				else
@@ -528,13 +496,15 @@ do	-- Metamethods and other important stuff
 		local UnlinkSound = "physics/metal/metal_box_impact_bullet%s.wav"
 
 		function ENT:Think()
-			if IsValid(self.Gun) then
-				if self:GetPos():DistToSqr(self.Gun:GetPos()) > MaxDistance then
+			local Gun = self:ACF_GetUserVar("Gun")
+
+			if IsValid(Gun) then
+				if self:GetPos():DistToSqr(Gun:GetPos()) > MaxDistance then
 					local USound = UnlinkSound:format(math.random(1, 3))
 
 					Sounds.SendSound(self, USound, 70, 100, 1)
-					Sounds.SendSound(self.Gun, USound, 70, 100, 1)
-					self:Unlink(self.Gun)
+					Sounds.SendSound(Gun, USound, 70, 100, 1)
+					self:Unlink(Gun)
 
 					self:HaltSimulation("Gun unlinked!")
 
@@ -567,29 +537,6 @@ do	-- Metamethods and other important stuff
 
 			self:NextThink(Clock.CurTime + self.ComputerInfo.ThinkTime)
 			return true
-		end
-	end
-
-	do	-- Dupe support
-		function ENT:PreEntityCopy()
-			if self.Gun then
-				duplicator.StoreEntityModifier(self, "ACFGun", {self.Gun:EntIndex()})
-			end
-
-			-- Wire dupe info
-			self.BaseClass.PreEntityCopy(self)
-		end
-
-		function ENT:PostEntityPaste(Player, Ent, CreatedEntities)
-			local EntMods = Ent.EntityMods
-
-			if EntMods.ACFGun then
-				self:Link(CreatedEntities[EntMods.ACFGun[1]])
-
-				EntMods.ACFGun = nil
-			end
-
-			self.BaseClass.PostEntityPaste(self, Player, Ent, CreatedEntities)
 		end
 	end
 

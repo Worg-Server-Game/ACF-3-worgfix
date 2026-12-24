@@ -12,7 +12,6 @@ local Classes		= ACF.Classes
 local Utilities		= ACF.Utilities
 local Sounds		= Utilities.Sounds
 local Clock			= Utilities.Clock
-local HookRun		= hook.Run
 local TimerSimple	= timer.Simple
 
 local math_Round    = math.Round
@@ -29,19 +28,201 @@ local MaxLinkDistance = ACF.LinkDistance ^ 2
 local UnlinkSound = "physics/metal/metal_box_impact_bullet%s.wav"
 
 do -- Random timer crew stuff
-	local function ReturnCrewTotalEff(Crew) return ENTITY.GetTable(Crew).TotalEff end
-	function ENT:UpdateAccuracyMod()
-		local SelfTbl = ENTITY.GetTable(self)
+	--- Whether Crew renders Turret controlled, and whether that cascades to vertical drives.
+	-- HeightRef is the vertical drive the cascade would reach, used for the above-it check; defaults to Turret.
+	local function CrewGrantsControl(Turret, Crew, HeightRef)
+		if ENTITY.GetTable(Crew).TotalEff < ACF.GunnerEfficiencyThreshold then return false, false end
 
-		SelfTbl.CrewsByType = SelfTbl.CrewsByType or {}
-		local Sum1, Count1 = ACF.WeightedLinkSum(SelfTbl.CrewsByType.Gunner or {}, ReturnCrewTotalEff)
-		local Sum2, Count2 = ACF.WeightedLinkSum(SelfTbl.CrewsByType.Commander or {}, ReturnCrewTotalEff)
-		local Sum3, Count3 = ACF.WeightedLinkSum(SelfTbl.CrewsByType.Pilot or {}, ReturnCrewTotalEff)
-		local Sum, Count = Sum1 + Sum2 + Sum3, Count1 + Count2 + Count3
-		local Val = (Count > 0) and (Sum / Count) or 0
-		SelfTbl.AccuracyCrewMod = math_Clamp(Val, ACF.CrewFallbackCoef, 1)
-		return SelfTbl.AccuracyCrewMod
+		local CrewParent = Crew:GetParent()
+
+		if CrewParent == Turret then return true, true end -- Mounted directly on the turret
+
+		local RemoteController = Crew.RemoteController
+		if IsValid(RemoteController) and RemoteController:IsActive() then return true, true end
+
+		-- Oscilating turrets (e.g. on the vertical drive, linked to the horizontal ring)
+		local Ancestor = CrewParent.ACF_TurretAncestor
+		while IsValid(Ancestor) do
+			if Ancestor == Turret then return true, true end
+			Ancestor = Ancestor.ACF_TurretAncestor
+		end
+
+		if CrewParent == Turret:GetParent() then -- Shares a parent with the turret
+			local CarriedMass = (Turret.TurretData.TotalMass or 0) + (Turret.ACF.Mass or 0)
+			if CarriedMass <= ACF.LightweightTurretMassLimit then return true, true end
+
+			-- Casemates traverse too little to need a dedicated gunner station, so they cascade at any mass,
+			-- as long as the gunner sits above the vertical drive itself rather than beside or below it
+			if (Turret.MaxDeg - Turret.MinDeg) <= ACF.CasemateArcLimit then
+				local Center = Crew:OBBCenter()
+				local CrewTop = Crew:LocalToWorld(Vector(Center.x, Center.y, Crew:OBBMaxs().z))
+				if CrewTop.z >= (HeightRef or Turret):GetPos().z then return true, true end
+			end
+
+			return true, false -- Controls, but no cascade to vertical drives
+		end
+
+		return false, false
 	end
+
+	-- Each turret only ever sets its own IsControlled (never a sub-turret's), to avoid two
+	-- UpdateControlled calls racing to overwrite the same field.
+	local function HasActiveLightweightController(Turret)
+		for Controller in pairs(Turret:ACF_GetUserVar("LightweightControllers") or {}) do
+			if IsValid(Controller) and Controller:IsActive() then return true end
+		end
+		return false
+	end
+
+	-- Whether any Gunner/Commander/Pilot crew linked to Turret grants control, or a Lightweight
+	-- Controller does. Cascade checks the cascade-to-vertical-drives result instead of self-control,
+	-- and HeightRef is the vertical drive the cascade would reach
+	local function IsGrantedControl(Turret, Cascade, HeightRef)
+		if HasActiveLightweightController(Turret) then return true end
+
+		local CrewsByType = Turret.CrewsByType
+		if not CrewsByType then return false end
+
+		for _, CrewType in ipairs({"Gunner", "Commander", "Pilot"}) do
+			for Crew in pairs(CrewsByType[CrewType] or {}) do
+				if not IsValid(Crew) then continue end
+
+				local Controls, Cascades = CrewGrantsControl(Turret, Crew, HeightRef)
+				if Cascade and Cascades then return true end
+				if not Cascade and Controls then return true end
+			end
+		end
+
+		return false
+	end
+
+	-- The crew linked to aim the turret, with why each one does not, for the aim control requirement.
+	-- Cascade means Turret is the ancestor horizontal drive, and we're explaining a failed cascade to a sub-turret.
+	local function GetIdleAimers(Turret, Cascade)
+		local Crews = {}
+
+		for _, CrewType in ipairs({"Gunner", "Commander", "Pilot"}) do
+			for Crew in pairs(Turret.CrewsByType[CrewType] or {}) do
+				if not IsValid(Crew) then continue end
+
+				local Reason
+
+				if ENTITY.GetTable(Crew).TotalEff < ACF.GunnerEfficiencyThreshold then
+					Reason = "Efficiency too low to aim"
+				elseif Cascade and Crew:GetParent() == Turret:GetParent() then
+					if (Turret.MaxDeg - Turret.MinDeg) > ACF.CasemateArcLimit then
+						Reason = "Turret too heavy, and its arc too wide, to cascade control from here"
+					else
+						Reason = "Top of gunner's head must be above the vertical drive to cascade control to it"
+					end
+				else
+					Reason = "Gunner must ride on the turret, or share its parent"
+				end
+
+				Crews[#Crews + 1] = { Crew = Crew, Reason = Reason }
+			end
+		end
+
+		return Crews
+	end
+
+	function ENT:UpdateControlled()
+		local SelfTbl = ENTITY.GetTable(self)
+		SelfTbl.CrewsByType = SelfTbl.CrewsByType or {}
+
+		if not ACF.CrewRequired then -- No crew needed, so skip control propagation
+			SelfTbl.IsControlled = true
+			self:SetRequirement("turret_aim_control", true)
+
+			return true
+		end
+
+		local Controlled = IsGrantedControl(self, false)
+		local Cascade, CascadeFrom = false, self
+
+		if not Controlled and SelfTbl.Turret == "Turret-V" then
+			local Ancestor = SelfTbl.ACF_TurretAncestor
+
+			-- Servos and actuators pass the horizontal drive's cascade along
+			while IsValid(Ancestor) and Ancestor.IsPassthrough do
+				Ancestor = Ancestor.ACF_TurretAncestor
+			end
+
+			if IsValid(Ancestor) and Ancestor.Turret == "Turret-H" then
+				Controlled = IsGrantedControl(Ancestor, true, self)
+				Cascade, CascadeFrom = true, Ancestor
+			end
+		end
+
+		SelfTbl.IsControlled = Controlled
+
+		-- Only weaponized turrets need someone aiming them
+		local Met = Controlled or not SelfTbl.IsWeaponized or SelfTbl.IsPassthrough
+
+		self:SetRequirement("turret_aim_control", Met, not Met and { Crews = GetIdleAimers(CascadeFrom, Cascade) })
+
+		return Controlled
+	end
+end
+
+-- Every currently-spawned acf_turret, driven each tick by the shared ACF_OnTick hook below.
+-- RunOrder is the ancestor-first sequence that hook walks; an AugmentedTimer rebuilds and
+-- re-sorts it a few times a second so ancestors always slew before their sub-turrets, while
+-- spawn appends immediately so a new turret slews from its first tick.
+local ActiveTurrets = {}
+local RunOrder = {}
+local RunCount = 0
+
+-- Depth in the turret ancestor chain (0 = root), used to sort turrets ancestor-first
+local function GetAncestorDepth(SelfTbl)
+	local Depth = 0
+	local Ancestor = SelfTbl.ACF_TurretAncestor
+
+	while IsValid(Ancestor) do
+		Depth = Depth + 1
+		Ancestor = ENTITY.GetTable(Ancestor).ACF_TurretAncestor
+	end
+
+	return Depth
+end
+
+local function CompareTurretDepth(A, B)
+	return ENTITY.GetTable(A).SortDepth < ENTITY.GetTable(B).SortDepth
+end
+
+-- Rebuilds RunOrder from ActiveTurrets, ancestor-first. Comparing against a cached SortDepth
+-- keeps table.sort off the ancestor-chain walk. Driven by an AugmentedTimer rather than the
+-- tick hook so the sort cost is spread over frames.
+-- Also nudges UpdateTurretMass here so a missed mass/parent event can't leave mass/CoM stuck forever; it no-ops unless MassCheckDelay has elapsed.
+local function RebuildTurretRunOrder()
+	RunCount = 0
+
+	for Entity in pairs(ActiveTurrets) do
+		if IsValid(Entity) then
+			RunCount = RunCount + 1
+			RunOrder[RunCount] = Entity
+			ENTITY.GetTable(Entity).SortDepth = GetAncestorDepth(ENTITY.GetTable(Entity))
+			Entity:UpdateTurretMass(false)
+		else
+			ActiveTurrets[Entity] = nil
+		end
+	end
+
+	for i = RunCount + 1, #RunOrder do
+		RunOrder[i] = nil
+	end
+
+	table.sort(RunOrder, CompareTurretDepth)
+end
+
+-- Appends a just-spawned turret so it slews from its first tick; the timer re-sorts it into
+-- ancestor-first position on its next pass.
+local function AppendTurretRunOrder(Entity)
+	if not IsValid(Entity) then return end
+
+	RunCount = RunCount + 1
+	RunOrder[RunCount] = Entity
+	ENTITY.GetTable(Entity).SortDepth = GetAncestorDepth(ENTITY.GetTable(Entity))
 end
 
 -- Some locals for entity functions that are stored as locals to avoid expensive
@@ -52,115 +233,278 @@ local ENT_GetTurretMassCenter
 local ENT_UpdateTurretSlew
 
 do	-- Spawn and Update funcs
-	local WireIO	= Utilities.WireIO
-	local Entities	= Classes.Entities
-	local Turrets	= Classes.Turrets
+	-- Children attach to the rotator in the engine, but CFW treats the turret as their parent and keeps the rotator
+	-- out of links, families and contraptions entirely
+	CFW.addTransformProxy("acf_turret", "Rotator", "acf_turret_rotator", "Turret")
 
-	CFW.addParentDetour("acf_turret", "Rotator")
+	local DefaultType = "ACF.Turrets.Drive.Horizontal"
 
-	local Inputs	= {
-		"Active (Enables movement of the turret.)",
-		"Angle (Global angle for the turret to attempt to aim at.) [ANGLE]",
-		"Vector (Position for the turret to attempt to aim at.) [VECTOR]"
-	}
+	-- Appends the selected drive's item-specific wire input (Bearing/Elevation).
+	-- Re-run from ACF_PostUpdateEntityData once the item is known, since the
+	-- generated wire setup runs before deserialization.
+	function ENT:ACF_SetupWireIO(Inputs, Outputs)
+		local Turret = self:ACF_GetUserVar("Turret")
 
-	local Outputs	= {
-		"Mass (Current amount of mass loaded onto the turret.)",
-		"Degrees (The number of degrees from center.)",
-		"Entity (The turret drive.) [ENTITY]"
-	}
-
-	local function VerifyData(Data)
-		if not Data.Turret then Data.Turret = Data.ID end
-
-		local Class = Classes.GetGroup(Turrets, Data.Turret)
-
-		if not Class then
-			Class = Turrets.Get("1-Turret")
-
-			Data.Destiny		= "Turrets"
-			Data.Turret			= "Turret-H"
+		if Turret and Turret.IsPassthroughGroup then -- Servos and actuators only take their own single input
+			for I = #Inputs, 1, -1 do Inputs[I] = nil end
 		end
 
-		local Turret = Turrets.GetItem(Class.ID, Data.Turret)
+		if Turret and Turret.SetupInputs then Turret.SetupInputs(self, Inputs) end
+		if Turret and Turret.SetupOutputs then Turret.SetupOutputs(self, Outputs) end
+	end
 
-		if Turret then
-			Data.Size		= Turret.Size
+	-- Clamp the ring size to the selected drive's bounds (replaces legacy VerifyData).
+	function ENT.ACF_OnVerifyClientData(ClientData)
+		local Sel    = ClientData.Turret
+		local Class  = (Sel and Classes.GetTypeByName(Sel.Type)) or Classes.GetTypeByName(DefaultType)
+		local Bounds = Class.Size
+
+		if Bounds then
+			ClientData.RingSize = math_Clamp(ACF.CheckNumber(ClientData.RingSize, Bounds.Base), Bounds.Min, Bounds.Max)
 		end
 
-		local Bounds	= Turret.Size
-		local Size		= ACF.CheckNumber(Data.RingSize, Bounds.Base)
+		local Stroke = Class.Stroke -- Actuators only
 
-		Data.RingSize	= math_Clamp(Size, Bounds.Min, Bounds.Max)
+		if Stroke then
+			ClientData.Stroke = math_Clamp(ACF.CheckNumber(ClientData.Stroke, Stroke.Base), Stroke.Min, Stroke.Max)
+		end
 	end
 
 	------------------
 
-	local function GetMass(Turret, Data)
-		return math_Round(math_max(Turret.Mass * (Data.RingSize / Turret.Size.Base), 5) ^ 1.5, 1)
+	local function GetMass(Turret, Size)
+		return math_Round(math_max(Turret.Mass * (Size / Turret.Size.Base), 5) ^ 1.5, 1)
 	end
 
-	local function UpdateTurret(Entity, Data, Class, Turret)
-		local Model		= Turret.Model
-		local Size		= Data.RingSize
+	function ENT.ACF_CheckSpawnLimit(Player)
+		return Player:CheckLimit("_acf_turret")
+	end
 
-		if Turrets.WillUseSmallModel(Size) and (Data.Turret == "Turret-H") then
-			Model	= Turret.ModelSmall
+	function ENT:ACF_PreSpawn(_, _, _, Data)
+		self.ACF = {}
+
+		local Sel   = Data and Data.Turret
+		local Class = Classes.GetTypeByName(Sel and Sel.Type or DefaultType) or Classes.GetTypeByName(DefaultType)
+		local Model = Class.Model
+		local Size  = Data and tonumber(Data.RingSize)
+
+		if Size and (Size < 12) and (Class.ID == "Turret-H") then
+			Model = Class.ModelSmall
 		end
 
-		Entity:SetScaledModel(Model)
+		-- Set before anything builds the armor mesh, since stored per-convex materials outrank it.
+		-- Raw spawn data holds the type as either a name or a {Type, Data} table
+		local SelType = istable(Sel) and Sel.Type or Sel
 
-		local RingHeight = Class.GetRingHeight({Type = Data.Turret, Ratio = Turret.Size.Ratio}, Size)
+		if isstring(SelType) and (Classes.GetTypeByName(SelType) or {}).ID == "Turret-L" then
+			self.ConvexMaterial = "Aluminum"
+		end
 
-		if Data.Turret == "Turret-H" then
-			Entity:SetSize(Vector(Size, Size, RingHeight))
+		self:SetScaledModel(Model)
+	end
+
+	local function CreateActuatorRod(self, Player)
+		local Rod = ents.Create("acf_actuator_rod")
+		if not IsValid(Rod) then return end
+
+		Rod:SetScaledModel("models/holograms/cylinder.mdl")
+		Rod:SetPos(self:GetPos())
+		Rod:SetAngles(self:GetAngles())
+		Rod:Spawn()
+
+		if IsValid(Player) then
+			Rod:CPPISetOwner(Player)
+			Rod:SetPlayer(Player)
+		end
+
+		self.Rod     = Rod
+		Rod.Actuator = self
+		Rod.Rotator  = self.Rotator
+
+		Rod:SetNWEntity("ACF.Actuator", self) -- So clients can mirror the actuator's color and material on the rod
+	end
+
+	-- The actuator rod is a solid child inside the body, which would block the drop trace
+	function ENT:ACF_PostMenuSpawn()
+		local Rod = self.Rod
+
+		if IsValid(Rod) then Rod:SetNotSolid(true) end
+
+		ACF.DropToFloor(self)
+
+		if IsValid(Rod) then Rod:SetNotSolid(false) end
+	end
+
+	function ENT:ACF_OnSpawn(Player)
+		local Rotator = ents.Create("acf_turret_rotator") -- Integral to the turret working, if this does not spawn then stop everything
+		if not IsValid(Rotator) then
+			self:Remove()
+			error(tostring(self) .. " did not have a valid rotator spawn with it, cancelling operation")
+			return
+		end
+
+		self.MassCheckDelay = 0
+		self.CoMCheckDelay  = 0
+		self.ScaledArmor    = 0
+		self.HandGear       = Classes.GetTypeByName("ACF.Turrets.Drive").HandGear
+		self.Disconnect     = false
+
+		self:SetNWEntity("ACF.Rotator", Rotator)
+
+		Rotator:SetModel("models/hunter/plates/plate.mdl")
+		Rotator:SetPos(self:GetPos())
+		Rotator:SetAngles(self:GetAngles())
+		Rotator:SetParent(self)
+		Rotator:Spawn()
+		Rotator:PhysicsInit(SOLID_VPHYSICS)
+		Rotator:SetRenderMode(RENDERMODE_NONE)
+		Rotator:SetNotSolid(true)
+		Rotator:DrawShadow(false)
+
+		self.Rotator     = Rotator
+		Rotator.Turret   = self
+		Rotator.Owner    = self
+		self.SpawnPlayer = Player -- The CPPI owner is only assigned after the first update, which creates the actuator rod
+
+		-- Enter the slew run order, otherwise the tick coordinator never reaches this turret
+		ActiveTurrets[self] = true
+		AppendTurretRunOrder(self)
+
+		ACF.AugmentedTimer(function(cfg) self:UpdateControlled(cfg) end, function() return IsValid(self) end, nil, {MinTime = 0.5, MaxTime = 1})
+	end
+
+	function ENT:ACF_PostUpdateEntityData()
+		local Turret   = self:ACF_GetUserVar("Turret")
+		local Class    = Turret:GetType()
+		local Group    = Classes.GetBaseClass(Class)
+		local TurretID = Turret.ID
+		local Size     = self:ACF_GetUserVar("RingSize")
+		local Model    = Turret.Model
+
+		if Group.WillUseSmallModel(Size) and (TurretID == "Turret-H") then
+			Model = Turret.ModelSmall
+		end
+
+		self:SetScaledModel(Model)
+
+		local RingHeight = Group.GetRingHeight({Type = TurretID, Ratio = Turret.Size.Ratio}, Size)
+		local IsActuator = TurretID == "Turret-L"
+		local Stroke     = IsActuator and self:ACF_GetUserVar("Stroke") or 0
+
+		if IsActuator then
+			self:SetSize(Vector(Size, Size, Stroke + Size))
+
+			-- Stroke long and half the bore wide; flush with the top of the body when retracted, so it slides out
+			-- as the rotator extends. Resizing resets its physics, so the mass is reapplied each time
+			if not IsValid(self.Rod) then
+				local Owner = self:CPPIGetOwner()
+
+				CreateActuatorRod(self, IsValid(Owner) and Owner or self.SpawnPlayer)
+			end
+
+			local Rod     = self.Rod
+			local Rotator = self.Rotator
+
+			if IsValid(Rod) and IsValid(Rotator) then
+				Rod.AllowReparent = true
+				Rod:SetParent(nil) -- Scalable entities resized while parented end up out of place
+
+				Rod:SetSize(Vector(Size * 0.5, Size * 0.5, Stroke))
+				Rod:SetPos(Rotator:LocalToWorld(Vector(0, 0, Size * 0.5)))
+				Rod:SetAngles(Rotator:GetAngles())
+
+				Rod:SetParent(self) -- Detoured onto the rotator, so it slides out with the payload
+				Rod.AllowReparent = false
+
+				Contraption.SetMass(Rod, 1)
+			end
+		elseif TurretID == "Turret-H" or TurretID == "Turret-S" then
+			self:SetSize(Vector(Size, Size, RingHeight))
 		else
-			Entity:SetScale(Size / 20)
+			self:SetScale(Size / 20)
 		end
 
-		Entity.ACF.Model	= Model
-		Entity.Name			= math_Round(Size, 2) .. "\" " .. Turret.Name
-		Entity.ShortName	= math_Round(Size, 2) .. "\" " .. Turret.ID
-		Entity.EntType		= Class.Name
-		Entity.ClassData	= Class
-		Entity.Class		= Class.ID
-		Entity.Turret		= Data.Turret
-		Entity.ID			= Turret.ID
+		local SizeText = IsActuator and (math_Round(Size, 2) .. "\"x" .. math_Round(Stroke, 1) .. "\" ") or (math_Round(Size, 2) .. "\" ")
+
+		self.ACF.Model    = Model
+		self.Name         = SizeText .. Turret.Name
+		self.ShortName    = SizeText .. Turret.ID
+		self.EntType      = Group.Name
+		self.Class        = Group.ID
+		self.ClassData    = Group
+		self.Turret       = TurretID
+		self.ID           = Turret.ID
+		self.IsServo      = TurretID == "Turret-S"
+		self.IsActuator   = IsActuator
+		self.IsPassthrough = self.IsServo or IsActuator -- Self-powered, single input, and pass a horizontal drive's control through
+		self.PowerData    = Turret.Power -- Servos and actuators only, replaces the handcrank/motor
+		self.Stroke       = Stroke
+
+		-- Lets the client draw the stroke overlay without a turret info request
+		self:SetNWFloat("ACF.ActuatorBore", IsActuator and Size or 0)
+		self:SetNWFloat("ACF.ActuatorStroke", Stroke)
 
 		local SizePerc = (Size - Turret.Size.Min) / (Turret.Size.Max - Turret.Size.Min)
-		local MaxMass		= ((Turret.MassLimit.Min * (1 - SizePerc)) + (Turret.MassLimit.Max * SizePerc)) ^ 2
-		Entity.MaxMass		= MaxMass
+		local MaxMass
 
-		Entity.TurretData	= {
-			Teeth		= Class.GetTeethCount(Turret, Size),
-			RingSize	= Size,
-			RingHeight	= RingHeight,
-			TotalMass	= 0,
-			LocalCoM	= Vector(),
-			Tilt		= 1,
-			TurretClass	= Data.Turret,
-			MaxMass		= MaxMass
+		if IsActuator then
+			MaxMass = Group.GetMaxLoad(Size, Stroke)
+		else
+			MaxMass = ((Turret.MassLimit.Min * (1 - SizePerc)) + (Turret.MassLimit.Max * SizePerc)) ^ 2
+		end
+
+		self.MaxMass = MaxMass
+
+		self.TurretData = {
+			Teeth       = Turret.Teeth and Group.GetTeethCount(Turret, Size) or 0,
+			RingSize    = Size,
+			RingHeight  = RingHeight,
+			Stroke      = Stroke,
+			TotalMass   = 0,
+			LocalCoM    = Vector(),
+			Tilt        = 1,
+			TurretClass = TurretID,
+			MaxMass     = MaxMass
 		}
 
 		-- Type-specific functions that differ between horizontal and vertical turret components
-		Entity.SlewFuncs	= Turret.SlewFuncs
+		self.SlewFuncs = Turret.SlewFuncs
 
-		Entity.DesiredAngle	= Entity.DesiredAngle or Angle(0, 0, 0)
-		Entity.CurrentAngle	= Entity.CurrentAngle or 0
+		self.DesiredAngle = self.DesiredAngle or Angle(0, 0, 0)
+		self.CurrentAngle = self.CurrentAngle or 0
 
 		-- This is TRUE whenever the last used angle input is Elevation/Bearing
 		-- Otherwise this is FALSE and will attempt to rotate to the Angle input
-		Entity.Manual		= true
-		Entity.UseVector	= false
-		Entity.DesiredVector = Vector()
-		Entity.DesiredDeg	= 0
+		self.Manual        = true
+		self.UseVector     = false
+		self.DesiredVector = Vector()
+		self.DesiredDeg    = 0
+
+		if self.IsServo then
+			self.OnAngle  = self:ACF_GetUserVar("OnAngle")
+			self.DesiredDeg = self.ServoOn and self.OnAngle or 0
+		end
+
+		if IsActuator then -- Kept as a fraction so a stroke change rescales it
+			self.ExtensionFrac    = self.ExtensionFrac or 0
+			self.DesiredExtension = self.ExtensionFrac * Stroke
+		end
+
+		-- Whether a Gunner/Commander/Pilot (or component) controls this turret; only matters
+		-- while weaponized (see InputDirection for what happens when uncontrolled)
+		self.IsControlled		= false
 
 		-- Any turrets that happen to get parented to this one, either directly or indirectly
 		-- Mass calculation will stop at this, and instead read whatever that turret has calculated
-		Entity.SubTurrets		= {}
+		self.SubTurrets = {}
 
 		-- Anything else deemed dynamic when it comes to mass (e.g. ammo, racks, fuel (for whatever reason))
-		Entity.DynamicEntities	= {}
+		self.DynamicEntities = {}
+
+		-- Whether this turret carries a weapon directly, or any sub-turret below it does
+		self.HasDirectWeapon	= false
+		self.IsWeaponized		= false
+		self.DirectWeapons		= {} -- Weapons on this turret, excluding any on sub-turrets
 
 		-- Three different mass types to track, all checked differently
 		--[[
@@ -168,68 +512,71 @@ do	-- Spawn and Update funcs
 			Dynamic is from any entities deemed able to change mass at will (ammo, racks, fuel)
 			SubTurret is from any turret components parented to this one, and will simply used whatever was calculated already
 		]]
-		Entity.StaticMass		= 0
-		Entity.StaticCoM		= Vector()
-		Entity.DynamicMass		= 0
-		Entity.DynamicCoM		= Vector()
-		Entity.SubTurretMass	= 0
-		Entity.SubTurretCoM		= Vector()
+		self.StaticMass    = 0
+		self.StaticCoM     = Vector()
+		self.DynamicMass   = 0
+		self.DynamicCoM    = Vector()
+		self.SubTurretMass = 0
+		self.SubTurretCoM  = Vector()
 
-		Entity.Active			= false
-		Entity.SlewRate			= 0 -- Rotation rate
-		Entity.Stabilized		= false
-		Entity.StabilizeAmount	= 0
-		Entity.LastRotatorAngle	= Entity.Rotator:GetAngles()
+		self.Active           = self.IsPassthrough -- Always powered
+		self.Overloaded       = false
+		self.SlewRate         = 0 -- Rotation rate
+		self.Stabilized       = false
+		self.StabilizeAmount  = 0
+		self.LastTurretAngle  = self:GetAngles()
+		self.LastThinkTime    = Clock.CurTime
 
-		Entity.MaxSlewRate		= 0
-		Entity.SlewAccel		= 0
+		self.MaxSlewRate = 0
+		self.SlewAccel   = 0
 
-		if Data.Turret == "Turret-H" then
-			Entity.MinDeg			= Data.MinDeg
-			Entity.MaxDeg			= Data.MaxDeg
-			Entity.HasArc			= not ((Data.MinDeg == -180) and (Data.MaxDeg == 180))
+		if TurretID == "Turret-H" then
+			local MinDeg = self:ACF_GetUserVar("MinDeg")
+			local MaxDeg = self:ACF_GetUserVar("MaxDeg")
+			self.MinDeg = MinDeg
+			self.MaxDeg = MaxDeg
+			self.HasArc = not ((MinDeg == -180) and (MaxDeg == 180))
+		elseif self.IsPassthrough then
+			self.MinDeg = -180
+			self.MaxDeg = 180
+			self.HasArc = false
 		else
-			Entity.MinDeg			= math_max(Data.MinDeg, -85)
-			Entity.MaxDeg			= math_min(Data.MaxDeg, 85)
-			Entity.HasArc			= true
+			self.MinDeg = math_max(self:ACF_GetUserVar("MinDeg"), -90)
+			self.MaxDeg = math_min(self:ACF_GetUserVar("MaxDeg"), 90)
+			self.HasArc = true
 		end
 
-		Entity.MotorMaxSpeed	= 1
-		Entity.MotorGearRatio	= 1
-		Entity.EffortScale		= 1
-		Entity.Complexity		= 1
+		self.MotorMaxSpeed  = 1
+		self.MotorGearRatio = 1
+		self.EffortScale    = 1
+		self.Complexity     = 1
 
-		local MaxSpeed	= Data.MaxSpeed or 0
-		Entity.SpeedLimited		= MaxSpeed > 0
-		Entity.MaxSpeed			= MaxSpeed
+		local MaxSpeed    = self:ACF_GetUserVar("MaxSpeed") or 0
+		self.SpeedLimited = MaxSpeed > 0
+		self.MaxSpeed     = MaxSpeed
 
-		if Entity.SoundPlaying == true then
-			Sounds.SendAdjustableSound(Entity, true)
+		if self.SoundPlaying == true then
+			Sounds.SendAdjustableSound(self, true)
 		end
-		Entity.SoundPlaying		= false
-		Entity.SoundPath		= Entity.HandGear.Sound
+		self.SoundPlaying = false
+		self.SoundPath    = (self.PowerData or self.HandGear).Sound
 
-		Entity.ScaledArmor		= (Turret.Armor.Min * (1 - SizePerc)) + (Turret.Armor.Max * SizePerc)
+		self.ScaledArmor  = Turret.Armor and ((Turret.Armor.Min * (1 - SizePerc)) + (Turret.Armor.Max * SizePerc)) or 0 -- Actuators are armored by material alone
 
-		WireIO.SetupInputs(Entity, Inputs, Data, Class, Turret)
-		WireIO.SetupOutputs(Entity, Outputs, Data, Class, Turret)
+		self:ACF_SetEntityName("ACF " .. self.Name)
+		self:SetNWString("Class", self.Class)
 
-		Entity:SetNWString("WireName", "ACF " .. Entity.Name)
-		Entity:SetNWString("Class", Entity.Class)
+		WireLib.TriggerOutput(self, "Mass", 0)
 
-		WireLib.TriggerOutput(Entity, "Mass", 0)
+		-- ACF.Activate(self, true) is invoked automatically by ACF_UpdateEntityData after this.
 
-		for _, v in ipairs(Entity.DataStore) do
-			Entity[v] = Data[v]
-		end
+		local Health    = self.ACF.Health
+		local MaxHealth = self.ACF.MaxHealth
+		self.DamageScale = (Health and MaxHealth) and math_max((Health / (MaxHealth * 0.75)) - 0.25 / 0.75, 0) or 1
 
-		ACF.Activate(Entity, true)
+		Contraption.SetMass(self, IsActuator and Group.GetActuatorMass(Size, Stroke) or GetMass(Turret, Size))
 
-		Entity.DamageScale		= math_max((Entity.ACF.Health / (Entity.ACF.MaxHealth * 0.75)) - 0.25 / 0.75, 0)
-
-		local Mass = GetMass(Turret, Data)
-
-		Contraption.SetMass(Entity, Mass)
+		self:UpdateTurretMass()
 	end
 
 	------------------
@@ -239,14 +586,14 @@ do	-- Spawn and Update funcs
 
 	function ENT:InvalidateClientInfo()
 		net.Start("ACF_InvalidateTurretInfo")
-			net.WriteEntity(self)
+			ACF.WriteEntity(self)
 		net.Broadcast()
 	end
 
 	net.Receive("ACF_RequestTurretInfo", function(_, Player)
-		local Entity = net.ReadEntity()
+		local Entity = ACF.ReadEntity()
 
-		if IsValid(Entity) then
+		if Entity and Entity:GetClass() == "acf_turret" then
 			local CoM = Entity.TurretData.LocalCoM
 			local Data = {
 				LocalCoM	= Vector(math_Round(CoM.x, 1), math_Round(CoM.y, 1), math_Round(CoM.z, 1)),
@@ -258,7 +605,7 @@ do	-- Spawn and Update funcs
 			}
 
 			net.Start("ACF_RequestTurretInfo")
-				net.WriteEntity(Entity)
+				ACF.WriteEntity(Entity)
 				net.WriteEntity(Entity.Rotator)
 				net.WriteVector(Data.LocalCoM)
 				net.WriteFloat(Data.Mass)
@@ -272,115 +619,20 @@ do	-- Spawn and Update funcs
 
 	------------------
 
-	function ACF.MakeTurret(Player, Pos, Angle, Data)
-		VerifyData(Data)
+	-- A turret's drive type (horizontal/vertical) is structural; it can only be changed
+	-- by respawning, not by updating an existing turret.
+	hook.Add("ACF_PreUpdateEntity", "ACF Turret Type Guard", function(Class, Entity, ClientData)
+		if Class ~= "acf_turret" then return end
+		if not Entity.Turret then return end -- Fresh spawn, nothing to compare against yet
 
-		local Class = Classes.GetGroup(Turrets, Data.Turret)
-		local Limit	= Class.LimitConVar.Name
+		local Sel     = ClientData and ClientData.Turret
+		local NewType = Sel and Classes.GetTypeByName(Sel.Type)
+		local NewID   = NewType and NewType.ID
 
-		if not Player:CheckLimit(Limit) then return false end
-
-		local Turret	= Turrets.GetItem(Class.ID, Data.Turret)
-
-		local CanSpawn	= HookRun("ACF_PreSpawnEntity", "acf_turret", Player, Data, Class, Turret)
-
-		if CanSpawn == false then return false end
-
-		local Entity = ents.Create("acf_turret")
-
-		if not IsValid(Entity) then return end
-
-		local Rotator = ents.Create("acf_turret_rotator") -- Integral to the turret working, if this does not spawn then stop everything
-		if not IsValid(Rotator) then
-			Entity:Remove()
-			error(Entity .. " did not have a valid rotator spawn with it, cancelling operation")
-			return
+		if NewID and (Entity.Turret ~= NewID) then
+			return false, "Turret type is mismatched!\n(" .. Entity.Turret .. " > " .. NewID .. ")"
 		end
-
-		Player:AddCleanup(Class.Cleanup, Entity)
-		Player:AddCount(Limit, Entity)
-
-		local Model	= Turret.Model
-		if (Data.RingSize < 12) and (Data.Turret == "Turret-H") then
-			Model	= Turret.ModelSmall
-		end
-
-		Entity.ACF				= {}
-
-		Contraption.SetModel(Entity, Model)
-
-		Entity:SetAngles(Angle)
-		Entity:SetPos(Pos)
-		Entity:Spawn()
-
-		Entity.DataStore		= Entities.GetArguments("acf_turret")
-		Entity.MassCheckDelay 	= 0
-		Entity.CoMCheckDelay	= 0
-		Entity.ScaledArmor		= 0
-		Entity.HandGear			= Class.HandGear
-		Entity.Disconnect		= false
-
-		Entity:SetNWEntity("ACF.Rotator", Rotator)
-
-		Rotator:SetModel("models/hunter/plates/plate.mdl")
-		Rotator:SetPos(Entity:GetPos())
-		Rotator:SetAngles(Entity:GetAngles())
-		Rotator:SetParent(Entity)
-		Rotator:Spawn()
-		Rotator:PhysicsInit(SOLID_VPHYSICS)
-		Rotator:SetRenderMode(RENDERMODE_NONE)
-		Rotator:SetNotSolid(true)
-		Rotator:DrawShadow(false)
-
-		Entity.Rotator			= Rotator
-		Rotator.Turret			= Entity
-		Rotator.Owner			= Entity
-
-		UpdateTurret(Entity, Data, Class, Turret)
-
-		Entity:UpdateOverlay(true)
-
-		ACF.AugmentedTimer(function(cfg) Entity:UpdateAccuracyMod(cfg) end, function() return IsValid(Entity) end, nil, {MinTime = 0.5, MaxTime = 1})
-
-		HookRun("ACF_OnSpawnEntity", "acf_turret", Entity, Data, Class, Turret)
-
-		return Entity
-	end
-
-	Entities.Register("acf_turret", ACF.MakeTurret, "Turret", "RingSize", "MinDeg", "MaxDeg", "MaxSpeed")
-
-	function ENT:Update(Data)
-		VerifyData(Data)
-
-		local SelfTbl = ENTITY.GetTable(self)
-
-		if SelfTbl.Turret ~= Data.Turret then return false, "Turret type is mismatched!\n(" .. SelfTbl.Turret .. " > " .. Data.Turret .. ")" end
-
-		local Class 	= Classes.GetGroup(Turrets, Data.Turret)
-		local Turret	= Turrets.GetItem(Class.ID, Data.Turret)
-		local OldClass	= SelfTbl.ClassData
-
-		local CanUpdate, Reason	= HookRun("ACF_PreUpdateEntity", "acf_turret", self, Data, Class, Turret)
-
-		if CanUpdate == false then return CanUpdate, Reason end
-
-		SelfTbl.Active		= false
-		SelfTbl.SlewRate	= 0
-
-		HookRun("ACF_OnEntityLast", "acf_turret", self, OldClass)
-
-		ACF.SaveEntity(self)
-
-		UpdateTurret(self, Data, Class, Turret)
-
-		ACF.RestoreEntity(self)
-
-		HookRun("ACF_OnUpdateEntity", "acf_turret", self, Data, Class, Turret)
-
-		self:UpdateTurretMass()
-
-		return true, "Turret updated successfully!"
-	end
+	end)
 
 	function ENT:OnRemove()
 		local SelfTbl = ENTITY.GetTable(self)
@@ -429,16 +681,29 @@ do	-- Spawn and Update funcs
 
 	local function Proxy_ACF_OnParent(self, _, _)
 		local SelfTbl = ENTITY.GetTable(self)
-		if (not IsValid(SelfTbl.ACF_TurretAncestor)) or (not Contraption.HasAncestor(self, SelfTbl.ACF_TurretAncestor)) then self.CFW_OnParented = nil SelfTbl.ACF_TurretAncestor = nil return end
+		local OldAncestor = SelfTbl.ACF_TurretAncestor
+		if not IsValid(OldAncestor) then return end
 
-		SelfTbl.ACF_TurretAncestor:UpdateTurretMass(false)
+		-- Notify even if no longer actually an ancestor, so it can recompute without us
+		OldAncestor:UpdateTurretMass(false)
+
+		if not Contraption.HasAncestor(self, OldAncestor) then
+			self.CFW_OnParented = nil
+			SelfTbl.ACF_TurretAncestor = nil
+		end
 	end
 
 	local function Proxy_ACF_OnMassChange(self)
 		local SelfTbl = ENTITY.GetTable(self)
-		if (not IsValid(SelfTbl.ACF_TurretAncestor)) or (not Contraption.HasAncestor(self, SelfTbl.ACF_TurretAncestor)) then self.ACF_OnMassChange = nil SelfTbl.ACF_TurretAncestor = nil return end
+		local OldAncestor = SelfTbl.ACF_TurretAncestor
+		if not IsValid(OldAncestor) then return end
 
-		SelfTbl.ACF_TurretAncestor:UpdateTurretMass(false)
+		OldAncestor:UpdateTurretMass(false)
+
+		if not Contraption.HasAncestor(self, OldAncestor) then
+			self.ACF_OnMassChange = nil
+			SelfTbl.ACF_TurretAncestor = nil
+		end
 	end
 
 	local function ParentLink(Turret, Entity, Connect)
@@ -446,14 +711,43 @@ do	-- Spawn and Update funcs
 			Entity.CFW_OnParented		= Proxy_ACF_OnParent
 			Entity.ACF_OnMassChange		= Proxy_ACF_OnMassChange
 			Entity.ACF_TurretAncestor	= Turret
+
+			-- Deletion doesn't reparent, so CFW_OnParented never fires for it
+			Entity:CallOnRemove("ACF_TurretAncestorNotify", function()
+				if IsValid(Turret) then Turret:UpdateTurretMass(false) end
+			end)
 		else
 			Entity.CFW_OnParented		= nil
 			Entity.ACF_OnMassChange		= nil
 			Entity.ACF_TurretAncestor	= nil
+
+			if IsValid(Entity) then Entity:RemoveCallOnRemove("ACF_TurretAncestorNotify") end
 		end
 
 		if IsValid(Turret) then
 			Turret:InvalidateClientInfo()
+		end
+	end
+
+	--- Refreshes IsWeaponized and bubbles a change one hop up to ACF_TurretAncestor. Never
+	--- recurses into a sub-turret's subtree, only reads its already-cached IsWeaponized.
+	local function UpdateWeaponized(Entity, HasDirectWeapon)
+		local Weaponized = HasDirectWeapon
+
+		if not Weaponized then
+			for SubTurret in pairs(Entity.SubTurrets) do
+				if IsValid(SubTurret) and SubTurret.IsWeaponized then
+					Weaponized = true
+					break
+				end
+			end
+		end
+
+		if Entity.IsWeaponized == Weaponized then return end
+		Entity.IsWeaponized = Weaponized
+
+		if IsValid(Entity.ACF_TurretAncestor) then
+			UpdateWeaponized(Entity.ACF_TurretAncestor, Entity.ACF_TurretAncestor.HasDirectWeapon)
 		end
 	end
 
@@ -469,11 +763,21 @@ do	-- Spawn and Update funcs
 
 		Entity.DynamicEntities	= {}
 		Entity.SubTurrets		= {}
+		Entity.DirectWeapons	= {}
 
 		local ChildList = GetFilteredChildren(Entity, {}, "acf_turret")
 
+		local HasDirectWeapon = false
+
 		for k in pairs(ChildList) do
 			local Class = k:GetClass()
+
+			if k == Entity.Rod then continue end -- Part of the actuator, not its load
+
+			if ACF.WeaponClasses[Class] then
+				HasDirectWeapon = true
+				Entity.DirectWeapons[k] = true
+			end
 
 			k.ACF_TurretAncestor = nil
 			if Class == "acf_turret" then
@@ -499,6 +803,7 @@ do	-- Spawn and Update funcs
 		end
 
 		Entity.StaticMass = Mass
+		Entity.HasDirectWeapon = HasDirectWeapon
 
 		local Rotator = Entity.Rotator
 		for Ent, PhysObj in pairs(AddCoM) do
@@ -507,6 +812,8 @@ do	-- Spawn and Update funcs
 		end
 
 		Entity.StaticCoM = CoM
+
+		UpdateWeaponized(Entity, HasDirectWeapon)
 	end
 
 	local function GetDynamicMass(Entity) -- Returns mass center (local to rotator) and amount from all "dynamic" entities, should be triggered after a resettable delay (only delayable by so long) in order to reduce spammed calls
@@ -578,8 +885,8 @@ do	-- Spawn and Update funcs
 	function ENT:UpdateSound()
 		local SelfTbl = ENTITY.GetTable(self)
 
-		local Motor       = SelfTbl.Motor
-		local SoundPath   = SelfTbl.HandGear.Sound
+		local Motor       = self:ACF_GetUserVar("Motor")
+		local SoundPath   = (SelfTbl.PowerData or SelfTbl.HandGear).Sound
 		local SoundPitch  = 70
 		local SoundVolume = 0.1
 
@@ -587,6 +894,10 @@ do	-- Spawn and Update funcs
 			SoundPath  = Motor.SoundPath
 			SoundPitch = Motor.SoundPitch and math_Clamp(Motor.SoundPitch * 100, 0, 255) or SoundPitch
 			SoundVolume = Motor.SoundVolume or SoundVolume
+		else -- Motorless drives (handcrank, servos, actuators) use their own sound, set by the sound replacer tool
+			SoundPath   = SelfTbl.CustomSound or SoundPath
+			SoundPitch  = SelfTbl.CustomPitch and math_Clamp(SelfTbl.CustomPitch * 100, 0, 255) or SoundPitch
+			SoundVolume = SelfTbl.CustomVolume or SoundVolume
 		end
 
 		SelfTbl.SoundPath   = SoundPath
@@ -597,32 +908,35 @@ do	-- Spawn and Update funcs
 	function ENT_UpdateTurretSlew(self, SelfTbl)
 		SelfTbl		        = SelfTbl or ENTITY.GetTable(self)
 
-		local SlewInput 	= SelfTbl.HandGear
+		local SlewInput 	= SelfTbl.PowerData or SelfTbl.HandGear
 		local Stabilized	= false
 		local StabilizeAmount	= 0
-		local MotorDistance = IsValid(SelfTbl.Motor) and (SelfTbl.Motor.CompSize * 7.5) or 0
+		local Motor, Gyro	= self:ACF_GetUserVar("Motor"), self:ACF_GetUserVar("Gyro")
+		local MotorDistance = IsValid(Motor) and (Motor.CompSize * 7.5) or 0
 		local MaxDistance 	= (((SelfTbl.TurretData.RingSize / 2) * 1.2) + 12 + MotorDistance) ^ 2
 
-		if IsValid(SelfTbl.Motor) and SelfTbl.Motor:GetPos():DistToSqr(self:GetPos()) > MaxDistance then
+		if IsValid(Motor) and Motor:GetPos():DistToSqr(self:GetPos()) > MaxDistance then
 			local USound = UnlinkSound:format(math.random(1, 3))
 
 			Sounds.SendSound(self, USound, 70, 100, 1)
-			Sounds.SendSound(SelfTbl.Motor, USound, 70, 100, 1)
-			self:Unlink(SelfTbl.Motor)
+			Sounds.SendSound(Motor, USound, 70, 100, 1)
+			self:Unlink(Motor)
+			Motor = nil
 
 			-- No sense checking for this separately since it can't function without the motor anyway
 			-- Using separate link distance as gyros can be parented to other things
-			if IsValid(SelfTbl.Gyro) and ENTITY.GetPos(SelfTbl.Gyro):DistToSqr(ENTITY.GetPos(self)) > MaxLinkDistance then
+			if IsValid(Gyro) and ENTITY.GetPos(Gyro):DistToSqr(ENTITY.GetPos(self)) > MaxLinkDistance then
 				Sounds.SendSound(self, USound, 70, 100, 1)
-				Sounds.SendSound(SelfTbl.Gyro, USound, 70, 100, 1)
-				self:Unlink(SelfTbl.Gyro)
+				Sounds.SendSound(Gyro, USound, 70, 100, 1)
+				self:Unlink(Gyro)
+				Gyro = nil
 			end
 		end
 
-		if IsValid(SelfTbl.Motor) and SelfTbl.Motor:IsActive() then
-			SlewInput	= SelfTbl.Motor:GetInfo()
-			Stabilized	= IsValid(SelfTbl.Gyro) and SelfTbl.Gyro:IsActive()
-			if Stabilized then StabilizeAmount = SelfTbl.Gyro:GetInfo() end
+		if IsValid(Motor) and Motor:IsActive() then
+			SlewInput	= Motor:GetInfo()
+			Stabilized	= IsValid(Gyro) and Gyro:IsActive()
+			if Stabilized then StabilizeAmount = Gyro:GetInfo() end
 		end
 
 		-- Scale for being off-axis, further affects friction
@@ -655,6 +969,7 @@ do	-- Spawn and Update funcs
 		if SelfTbl.SpeedLimited then SelfTbl.MaxSlewRate = math_min(SelfTbl.MaxSlewRate, SelfTbl.MaxSpeed) end
 		SelfTbl.SlewAccel			= SlewData.SlewAccel * SelfTbl.Complexity
 		SelfTbl.EffortScale		= SlewData.EffortScale or 1 -- Sound scaling
+		SelfTbl.Overloaded		= SlewData.Overloaded or false
 		SelfTbl.Stabilized			= Stabilized
 		SelfTbl.StabilizeAmount	= StabilizeAmount
 	end
@@ -742,24 +1057,51 @@ do -- Overlay
 		local TotalMass	= math_Round(SelfTbl.TurretData.TotalMass, 1)
 		local MaxMass	= math_Round(SelfTbl.MaxMass, 1)
 
-		State:AddNumber("Max Rotation", SlewMax, " deg/s")
-		State:AddNumber("Accel", SlewAccel, " deg/s^2")
-		State:AddNumber("Teeth", SelfTbl.TurretData.Teeth, " t")
-		State:AddProgressBar("Current Mass", TotalMass, MaxMass, " kg")
+		if SelfTbl.IsActuator then
+			State:AddNumber("Max Speed", SlewMax, " in/s")
+			State:AddNumber("Accel", SlewAccel, " in/s^2")
+			State:AddProgressBar("Current Load", TotalMass, MaxMass, " kg")
+			State:AddKeyValue("Target Extension", math_Round(SelfTbl.DesiredExtension, 1) .. "/" .. math_Round(SelfTbl.Stroke, 1) .. " in")
+
+			if SelfTbl.Overloaded then
+				local _, Detail = ACF.Diagnostics.Describe("actuator_overloaded")
+
+				State:AddError(Detail, "actuator_overloaded")
+			end
+		else
+			State:AddNumber("Max Rotation", SlewMax, " deg/s")
+			State:AddNumber("Accel", SlewAccel, " deg/s^2")
+			State:AddNumber("Teeth", SelfTbl.TurretData.Teeth, " t")
+			State:AddProgressBar("Current Mass", TotalMass, MaxMass, " kg")
+		end
 
 		if SelfTbl.HasArc then
 			State:AddKeyValue("Arc", SelfTbl.MinDeg .. "/" .. SelfTbl.MaxDeg)
+		elseif SelfTbl.IsServo then
+			State:AddKeyValue("State", SelfTbl.ServoOn and "On" or "Off")
+			State:AddKeyValue("On Angle", SelfTbl.OnAngle)
 		end
 
-		if IsValid(SelfTbl.Motor) then
-			State:AddKeyValue("Motor", tostring(SelfTbl.Motor))
+		if not SelfTbl.IsPassthrough then -- Weapons never gate a servo or actuator
+			if SelfTbl.IsWeaponized then
+				State:AddKeyValue("Weaponized", "Yes")
+				State:AddKeyValue("Controlled", SelfTbl.IsControlled and "Yes" or "No")
+			else
+				State:AddKeyValue("Weaponized", "No")
+			end
 		end
 
-		if IsValid(SelfTbl.Gyro) then
-			State:AddKeyValue("Gyro", tostring(SelfTbl.Gyro))
+		local Motor, Gyro = self:ACF_GetUserVar("Motor"), self:ACF_GetUserVar("Gyro")
+
+		if IsValid(Motor) then
+			State:AddKeyValue("Motor", tostring(Motor))
 		end
 
-		if SelfTbl.Stabilized and IsValid(SelfTbl.Gyro) and IsValid(SelfTbl.Motor) then
+		if IsValid(Gyro) then
+			State:AddKeyValue("Gyro", tostring(Gyro))
+		end
+
+		if SelfTbl.Stabilized and IsValid(Gyro) and IsValid(Motor) then
 			State:AddLabel("Motor stabilized at " .. math_Round(SelfTbl.StabilizeAmount * 100, 1) .. "%")
 		elseif SelfTbl.Stabilized then
 			State:AddLabel("Naturally stabilized at " .. math_Round(SelfTbl.StabilizeAmount * 100, 1) .. "%")
@@ -769,19 +1111,22 @@ end
 
 do -- Metamethods
 	do	-- Links
-		ACF.RegisterLinkSource("acf_turret", "Motors")
-		ACF.RegisterLinkSource("acf_turret", "Gyros")
+		ACF.RegisterLinkSource("acf_turret", "Motor", true, true)
+		ACF.RegisterLinkSource("acf_turret", "Gyro", true, true)
 
 		-- Motor links
 
 		ACF.RegisterClassLink("acf_turret", "acf_turret_motor", function(This, Motor)
-			if IsValid(This.Motor) then return false, "This turret already has a motor linked!" end
+			if This.IsPassthrough then return false, "Servos and actuators are self-powered and can't take a motor!" end
+			if IsValid(This:ACF_GetUserVar("Motor")) then return false, "This turret already has a motor linked!" end
 			if IsValid(Motor.Turret) and (Motor.Turret ~= This) then return false, "This motor is already linked to different turret!" end
 			if IsValid(Motor.Turret) and (Motor.Turret == This) then return false, "This motor is already linked to this turret!" end
 			if This:GetPos():DistToSqr(Motor:GetPos()) > ((((This.TurretData.RingSize / 2) * 1.2) + 12 + Motor.CompSize * 7.5) ^ 2) then return false, "This motor is too far from the turret!" end
 
-			This.Motor		= Motor
+			This:ACF_SetUserVar("Motor", Motor)
 			Motor.Turret	= This
+
+			ACF.Hints.Set(Motor, "turret_motor_no_drive", false)
 
 			Motor:ValidatePlacement()
 			This:UpdateTurretSlew()
@@ -793,12 +1138,16 @@ do -- Metamethods
 		end)
 
 		ACF.RegisterClassUnlink("acf_turret", "acf_turret_motor", function(This, Motor)
-			if not IsValid(This.Motor) then return false, "This turret doesn't have a motor linked!" end
-			if not IsValid(Motor.Turret) then return false, "This motor isn't linked to a turret!" end
-			if This.Motor ~= Motor then return false, "This turret isn't linked to this motor!" end
+			local Linked = This:ACF_GetUserVar("Motor")
 
-			This.Motor		= nil
+			if not IsValid(Linked) then return false, "This turret doesn't have a motor linked!" end
+			if not IsValid(Motor.Turret) then return false, "This motor isn't linked to a turret!" end
+			if Linked ~= Motor then return false, "This turret isn't linked to this motor!" end
+
+			This:ACF_SetUserVar("Motor", nil)
 			Motor.Turret	= nil
+
+			ACF.Hints.Set(Motor, "turret_motor_no_drive", true)
 
 			Motor:ValidatePlacement()
 			This:UpdateTurretSlew()
@@ -812,7 +1161,8 @@ do -- Metamethods
 		-- Gyro links
 
 		ACF.RegisterClassLink("acf_turret", "acf_turret_gyro", function(This, Gyro)
-			if IsValid(This.Gyro) then return false, "This turret already has a gyro linked!" end
+			if This.IsPassthrough then return false, "Servos and actuators can't be stabilized!" end
+			if IsValid(This:ACF_GetUserVar("Gyro")) then return false, "This turret already has a gyro linked!" end
 			if Gyro.IsDual then
 				if IsValid(Gyro[This.ID]) then return false, "This gyro is already linked to this type of turret!" end
 				if This:GetPos():DistToSqr(Gyro:GetPos()) > MaxLinkDistance then return false, "This gyro is too far from the turret!" end
@@ -825,8 +1175,9 @@ do -- Metamethods
 				Gyro.Turret		= This
 			end
 
-			This.Gyro	= Gyro
+			This:ACF_SetUserVar("Gyro", Gyro)
 
+			Gyro:UpdateLinkHints()
 			This:UpdateTurretSlew()
 
 			This:UpdateOverlay(true)
@@ -836,7 +1187,9 @@ do -- Metamethods
 		end)
 
 		ACF.RegisterClassUnlink("acf_turret", "acf_turret_gyro", function(This, Gyro)
-			if not IsValid(This.Gyro) then return false, "This turret doesn't have a gyro linked!" end
+			local Linked = This:ACF_GetUserVar("Gyro")
+
+			if not IsValid(Linked) then return false, "This turret doesn't have a gyro linked!" end
 
 			if Gyro.IsDual then
 				if not IsValid(Gyro[This.ID]) then return false, "This gyro isn't linked to this type of turret!" end
@@ -845,13 +1198,14 @@ do -- Metamethods
 				Gyro[This.ID]	= nil
 			else
 				if not IsValid(Gyro.Turret) then return false, "This gyro isn't linked to a turret!" end
-				if This.Gyro ~= Gyro then return false, "This turret isn't linked to this gyro!" end
+				if Linked ~= Gyro then return false, "This turret isn't linked to this gyro!" end
 
 				Gyro.Turret		= nil
 			end
 
-			This.Gyro	= nil
+			This:ACF_SetUserVar("Gyro", nil)
 
+			Gyro:UpdateLinkHints()
 			This:UpdateTurretSlew()
 
 			This:UpdateOverlay(true)
@@ -859,42 +1213,6 @@ do -- Metamethods
 
 			return true, "Gyro unlinked successfully."
 		end)
-	end
-
-	do	-- Dupe Support
-		function ENT:PreEntityCopy()
-			local SelfTbl = ENTITY.GetTable(self)
-
-			if IsValid(SelfTbl.Motor) then
-				duplicator.StoreEntityModifier(self, "ACFMotor", {SelfTbl.Motor:EntIndex()})
-			end
-
-			-- Gyros!
-			if IsValid(SelfTbl.Gyro) then
-				duplicator.StoreEntityModifier(self, "ACFGyro", {SelfTbl.Gyro:EntIndex()})
-			end
-
-			-- Wire dupe info
-			self.BaseClass.PreEntityCopy(self)
-		end
-
-		function ENT:PostEntityPaste(Player, Ent, CreatedEntities)
-			local EntMods = Ent.EntityMods
-
-			if EntMods.ACFMotor then
-				self:Link(CreatedEntities[EntMods.ACFMotor[1]])
-
-				EntMods.ACFMotor = nil
-			end
-
-			if EntMods.ACFGyro then
-				self:Link(CreatedEntities[EntMods.ACFGyro[1]])
-
-				EntMods.ACFGyro = nil
-			end
-
-			self.BaseClass.PostEntityPaste(self, Player, Ent, CreatedEntities)
-		end
 	end
 
 	do	-- Think
@@ -915,10 +1233,7 @@ do -- Metamethods
 		end
 		ENT.SetSoundState = SetSoundState
 
-		function ENT:InputDirection(Direction)
-			local SelfTbl = ENTITY.GetTable(self)
-			if SelfTbl.Disabled then return end
-
+		local function ApplyDirection(SelfTbl, Direction)
 			SelfTbl.Manual		= true
 			SelfTbl.UseVector	= false
 
@@ -930,8 +1245,10 @@ do -- Metamethods
 			SelfTbl.Manual		= false
 
 			if isangle(Direction) then
-				Direction:Normalize()
-				SelfTbl.DesiredAngle = Direction
+				-- Copy first, Direction may still be stored elsewhere and must not be mutated
+				local Normalized = Angle(Direction)
+				Normalized:Normalize()
+				SelfTbl.DesiredAngle = Normalized
 
 				return
 			end
@@ -943,18 +1260,48 @@ do -- Metamethods
 			end
 		end
 
-		function ENT:Think() -- The meat and POE-TAE-TOES of the turret working
+		function ENT:InputDirection(Direction)
 			local SelfTbl = ENTITY.GetTable(self)
+			if SelfTbl.Disabled or SelfTbl.IsPassthrough then return end -- Servos and actuators only take State/Extend
 
+			-- Uncontrolled weaponized turrets don't aim at all; stabilization/slewing continue as normal
+			if SelfTbl.IsWeaponized and not SelfTbl.IsControlled then return end
+
+			ApplyDirection(SelfTbl, Direction)
+		end
+
+		function ENT:InputState(On)
+			local SelfTbl = ENTITY.GetTable(self)
+			if SelfTbl.Disabled or not SelfTbl.IsServo then return end
+
+			SelfTbl.ServoOn = On
+			ApplyDirection(SelfTbl, On and SelfTbl.OnAngle or 0)
+		end
+
+		function ENT:InputExtension(Frac)
+			local SelfTbl = ENTITY.GetTable(self)
+			if SelfTbl.Disabled or not SelfTbl.IsActuator then return end
+
+			SelfTbl.ExtensionFrac    = math_Clamp(Frac, 0, 1)
+			SelfTbl.DesiredExtension = SelfTbl.ExtensionFrac * SelfTbl.Stroke
+
+			self:UpdateOverlay()
+		end
+
+		-- The meat and POE-TAE-TOES of the turret working. Called by the ACF_OnTick coordinator below,
+		-- ancestors first, instead of via ENT:Think()/NextThink
+		local function RunTurretSlew(self, SelfTbl)
 			if SelfTbl.Disabled then
 				SetSoundState(self, false, SelfTbl)
-				ENTITY.NextThink(self, Clock.CurTime + 0.1)
+				SelfTbl.LastTurretAngle = ENTITY.GetAngles(self)
+				SelfTbl.LastThinkTime	= Clock.CurTime
 
-				return true
+				return
 			end
 
 			ENT_CheckCoM(self, false, SelfTbl)
-			local Tick		= Clock.DeltaTime
+			-- Real elapsed time since last update, not assumed to be one tick
+			local Tick		= math_max(Clock.CurTime - (SelfTbl.LastThinkTime or Clock.CurTime), 0)
 			local Rotator	= SelfTbl.Rotator
 			if not IsValid(Rotator) then ENTITY.Remove(self) return end
 
@@ -967,15 +1314,16 @@ do -- Metamethods
 			local AngleChange	= SelfTbl.CurrentAngle
 
 			-- Something or another has caused the turret to be unable to rotate, so don't waste the extra processing time
-			if MaxImpulse == 0 then
-				SelfTbl.LastRotatorAngle = ENTITY.GetAngles(Rotator)
+			-- Also catches a NaN rate from CalcSpeed, which would otherwise poison CurrentAngle
+			if MaxImpulse <= 0 then
+				SelfTbl.LastTurretAngle = ENTITY.GetAngles(self)
+				SelfTbl.LastThinkTime	= Clock.CurTime
 
 				if SelfTbl.SoundPlaying == true then
 					SetSoundState(self, false, SelfTbl)
 				end
 
-				ENTITY.NextThink(self, Clock.CurTime + 0.1)
-				return true
+				return
 			end
 
 			if SelfTbl.UseVector and SelfTbl.Manual == false then
@@ -984,22 +1332,28 @@ do -- Metamethods
 				SelfTbl.DesiredAngle = VECTOR.Angle(DesiredAngle)
 			end
 
-			local StabAmt	= math_Clamp(SelfTbl.SlewFuncs.GetStab(self), -SlewMax, SlewMax)
-			local StabSign	= -StabAmt < 0 and -1 or 1
+			-- Acceleration-free correction that cancels motion of whatever the turret is mounted to,
+			-- so a stabilized turret holds aim on a turning platform. Only the sum with SlewRate is
+			-- bounded (below); the motor's SlewAccel governs slewing toward the aim point, not this.
+			local FeedFwd	= SelfTbl.SlewFuncs.GetStab(self)
 
-			local TargetBearing	= math_Round(SelfTbl.SlewFuncs.GetTargetBearing(self, StabAmt), 8)
+			-- GetTargetBearing solves fresh against live orientation, so it already includes the
+			-- mount drift FeedFwd handles. Subtract it back out so the accel-limited feedback path
+			-- only chases operator-commanded error and the two don't double-correct.
+			local TargetBearing	= math_Round(SelfTbl.SlewFuncs.GetTargetBearing(self) - FeedFwd, 8)
 
 			local Sign			= TargetBearing < 0 and -1 or 1
 			local Dist			= math_abs(TargetBearing)
 			local FinalAccel	= math_Clamp(TargetBearing, -MaxImpulse, MaxImpulse)
 			local BrakingDist	= SelfTbl.SlewRate ^ 2 / math_abs(FinalAccel) / 2
 
-			if StabSign == Sign then
-				StabAmt = StabAmt * math_min(math_max(0, 1 - (math_abs(StabAmt) / MaxImpulse) ^ 2), 1)
-			end
+			-- SlewRate is world-frame but SlewMax is the motor's local limit; when the mount turns
+			-- the way we're slewing, FeedFwd eats into the motor's speed unless SlewRate may exceed it
+			local SlewLow	= -SlewMax - math_max(FeedFwd, 0)
+			local SlewHigh	= SlewMax - math_min(FeedFwd, 0)
 
 			if SelfTbl.Active then
-				SelfTbl.SlewRate = math_Clamp(SelfTbl.SlewRate + (math_abs(FinalAccel) * ((Dist + (SelfTbl.SlewRate * 2 * -Sign)) >= BrakingDist and Sign or -Sign)), -SlewMax, SlewMax)
+				SelfTbl.SlewRate = math_Clamp(SelfTbl.SlewRate + (math_abs(FinalAccel) * ((Dist + (SelfTbl.SlewRate * 2 * -Sign)) >= BrakingDist and Sign or -Sign)), SlewLow, SlewHigh)
 
 				if SelfTbl.SlewRate ~= 0 and (Dist <= math_abs(FinalAccel)) and (SelfTbl.SlewRate <= FinalAccel) then
 					SelfTbl.SlewRate = 0
@@ -1009,15 +1363,24 @@ do -- Metamethods
 				SelfTbl.SlewRate = SelfTbl.SlewRate - (math_min(SlewAccel, math_abs(SelfTbl.SlewRate)) * (SelfTbl.SlewRate >= 0 and 1 or -1))
 			end
 
-			SelfTbl.CurrentAngle = SelfTbl.CurrentAngle + math_Clamp(SelfTbl.SlewRate + StabAmt, -SlewMax, SlewMax)
+			-- Feedforward has acceleration headroom above a normal slew, but a violent enough
+			-- platform spin still leaves residual aim drift
+			SelfTbl.CurrentAngle = SelfTbl.CurrentAngle + math_Clamp(SelfTbl.SlewRate + FeedFwd, -SlewMax * 2, SlewMax * 2)
 
-			if SelfTbl.HasArc then
-				SelfTbl.CurrentAngle = math_Clamp(SelfTbl.CurrentAngle, -SelfTbl.MaxDeg, -SelfTbl.MinDeg)
+			if SelfTbl.IsActuator then -- CurrentAngle is inches of extension here
+				SelfTbl.CurrentAngle = math_Clamp(SelfTbl.CurrentAngle, 0, SelfTbl.Stroke)
+
+				WireLib.TriggerOutput(self, "Extension", SelfTbl.CurrentAngle / SelfTbl.Stroke)
+				WireLib.TriggerOutput(self, "Length", SelfTbl.CurrentAngle)
+			else
+				if SelfTbl.HasArc then
+					SelfTbl.CurrentAngle = math_Clamp(SelfTbl.CurrentAngle, -SelfTbl.MaxDeg, -SelfTbl.MinDeg)
+				end
+
+				SelfTbl.CurrentAngle = math.NormalizeAngle(SelfTbl.CurrentAngle)
+
+				WireLib.TriggerOutput(self, "Degrees", -SelfTbl.CurrentAngle)
 			end
-
-			SelfTbl.CurrentAngle = math.NormalizeAngle(SelfTbl.CurrentAngle)
-
-			WireLib.TriggerOutput(self, "Degrees", -SelfTbl.CurrentAngle)
 
 			SelfTbl.SlewFuncs.SetRotatorAngle(self, SelfTbl.Rotator)
 
@@ -1041,19 +1404,44 @@ do -- Metamethods
 				end
 			end
 
-			SelfTbl.LastRotatorAngle	= Rotator:GetAngles()
-
-			ENTITY.NextThink(self, Clock.CurTime)
-
-			return true
+			SelfTbl.LastTurretAngle	= self:GetAngles()
+			SelfTbl.LastThinkTime	= Clock.CurTime
 		end
+
+		ACF.AugmentedTimer(
+			function() RebuildTurretRunOrder() end,
+			function() return true end,
+			nil,
+			{MinTime = 1, MaxTime = 2}
+		)
+
+		hook.Add("ACF_OnTick", "ACF Turret Slew", function()
+			for i = 1, RunCount do
+				local Entity = RunOrder[i]
+
+				-- Removed turrets linger until the next RebuildTurretRunOrder; skip them meanwhile
+				if IsValid(Entity) then
+					RunTurretSlew(Entity, ENTITY.GetTable(Entity))
+				end
+			end
+		end)
 	end
 
 	do	-- Input/Outputs/Eventually linking
 		ACF.AddInputAction("acf_turret", "Active", function(Entity, Value)
-			if Entity.Disabled then return end
+			if Entity.Disabled or Entity.IsPassthrough then return end
 
 			Entity.Active = tobool(Value)
+		end)
+
+		ACF.AddInputAction("acf_turret", "State", function(Entity, Value) -- Only on servos
+			Entity:InputState(tobool(Value))
+		end)
+
+		ACF.AddInputAction("acf_turret", "Extend", function(Entity, Value) -- Only on actuators
+			if not isnumber(Value) then return end
+
+			Entity:InputExtension(Value)
 		end)
 
 		ACF.AddInputAction("acf_turret", "Angle", function(Entity, Value)
@@ -1084,6 +1472,8 @@ do -- Metamethods
 	do	-- Activation and Damage handling
 
 		function ENT:Enable()
+			if self.IsPassthrough then self.Active = true end
+
 			self:UpdateOverlay()
 		end
 
@@ -1093,30 +1483,6 @@ do -- Metamethods
 			SelfTbl.Active 	= false
 			SelfTbl.SlewRate	= 0
 			self:UpdateOverlay()
-		end
-
-		------------------
-
-		function ENT:ACF_Activate(Recalc)
-			local SelfTbl = ENTITY.GetTable(self)
-			local SelfACF = SelfTbl.ACF
-
-			local PhysObj	= SelfACF.PhysObj
-			local Area		= PHYSOBJ.GetSurfaceArea(PhysObj) * ACF.InchToCmSq
-			local Armour	= SelfTbl.ScaledArmor
-			local Health	= (Area / ACF.Threshold) * 5
-			local Percent	= 1
-
-			if Recalc and SelfACF.Health and SelfACF.MaxHealth then
-				Percent = SelfACF.Health / SelfACF.MaxHealth
-			end
-
-			SelfACF.Area		= Area
-			SelfACF.Health		= Health * Percent
-			SelfACF.MaxHealth	= Health
-			SelfACF.Armour		= Armour * Percent
-			SelfACF.MaxArmour	= Armour
-			SelfACF.Type		= "Prop"
 		end
 
 		local TempDamageVector = Vector(0, 0, 0)
@@ -1174,7 +1540,6 @@ do -- Metamethods
 			local NewHealth = math_max(0, Health - HitRes.Damage)
 
 			SelfTbl.ACF.Health = NewHealth
-			SelfTbl.ACF.Armour = SelfTbl.ACF.MaxArmour * (NewHealth / SelfTbl.ACF.MaxHealth)
 
 			SelfTbl.DamageScale = math_max((SelfTbl.ACF.Health / (SelfTbl.ACF.MaxHealth * 0.75)) - 0.25 / 0.75, 0)
 			self:UpdateOverlay()
@@ -1186,13 +1551,10 @@ do -- Metamethods
 			local SelfTbl = ENTITY.GetTable(self)
 			SelfTbl.DamageScale = math_max((SelfTbl.ACF.Health / (SelfTbl.ACF.MaxHealth * 0.75)) - 0.25 / 0.75, 0)
 
-			SelfTbl.ACF.Armour = SelfTbl.ACF.MaxArmour * (SelfTbl.ACF.Health / SelfTbl.ACF.MaxHealth)
-
 			self:UpdateOverlay()
 		end
 
 		function ENT:CFW_OnParented(Entity, _) -- Potentially called many times a second, so we won't force mass to update
-			local SelfTbl = ENTITY.GetTable(self)
 			local Class   = ENTITY.GetClass(self)
 
 			if Class == "acf_turret_rotator" then return end
@@ -1202,7 +1564,9 @@ do -- Metamethods
 			-- Should only be called when parenting, checks the position of the motor relative to the ring
 			-- Shooouuld be using CFW_OnParented as it was made with this in mind, but turret entities will overwrite it with the above function to ensure everything is captured
 			if Class == "acf_turret_motor" then Entity:ValidatePlacement() end
-			if IsValid(SelfTbl.Motor) then SelfTbl.Motor:ValidatePlacement() end
+			local Motor = self:ACF_GetUserVar("Motor")
+
+			if IsValid(Motor) then Motor:ValidatePlacement() end
 		end
 
 		function ENT:GetCost()
@@ -1211,6 +1575,10 @@ do -- Metamethods
 
 			if SelfTbl.Turret == "Turret-H" then
 				return 0.1 * Size
+			elseif SelfTbl.IsActuator then
+				return SelfTbl.ClassData.GetActuatorCost(Size, SelfTbl.Stroke)
+			elseif SelfTbl.IsServo then
+				return 0.15 * Size
 			else
 				return 0.2 * Size
 			end
@@ -1220,12 +1588,12 @@ do -- Metamethods
 			local SelfTbl   = ENTITY.GetTable(self)
 			-- TODO: Destroy sound when that gets added
 
-			if IsValid(SelfTbl.Motor) then
-				SelfTbl.Motor:ValidatePlacement()
-				SelfTbl:Unlink(SelfTbl.Motor)
-			end
+			ActiveTurrets[self] = nil
 
-			if IsValid(SelfTbl.Gyro) then self:Unlink(SelfTbl.Gyro) end
+			local Motor = self:ACF_GetUserVar("Motor")
+
+			if IsValid(Motor) then Motor:ValidatePlacement() end
+			if IsValid(SelfTbl.Rod) then SelfTbl.Rod:Remove() end
 
 			WireLib.Remove(self)
 		end

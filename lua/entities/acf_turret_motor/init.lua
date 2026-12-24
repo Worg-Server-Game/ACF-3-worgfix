@@ -8,161 +8,82 @@ include("shared.lua")
 local ACF			= ACF
 local Contraption	= ACF.Contraption
 local Classes		= ACF.Classes
-local Utilities		= ACF.Utilities
-local HookRun		= hook.Run
+
+local DefaultType = "ACF.Turrets.Motor.Electric"
 
 do	-- Spawn and Update funcs
-	local WireIO	= Utilities.WireIO
-	local Entities	= Classes.Entities
-	local Turrets	= Classes.Turrets
-
-	local Outputs	= {
-		"Entity (The turret motor itself.) [ENTITY]"
-	}
-
-	local function VerifyData(Data)
-		if not Data.Motor then Data.Motor = Data.Id end
-
-		local Class = Classes.GetGroup(Turrets, Data.Motor)
-
-		if not Class then
-			Class = Turrets.Get("2-Motor")
-
-			Data.Destiny		= "TurretMotors"
-			Data.Motor			= "Motor-ELC"
-		end
-
-		local Motor = Turrets.GetItem(Class.ID, Data.Motor)
-
-		if not Motor then
-			Motor = Turrets.GetItem(Class.ID, "Motor-ELC")
-		end
-
-		Data.ID		= Motor.ID
-
-		Data.CompSize	= math.Clamp(Data.CompSize, Motor.ScaleLimit.Min, Motor.ScaleLimit.Max)
-
-		Data.Teeth		= math.Clamp(math.Round(Data.Teeth), Motor.Teeth.Min, Motor.Teeth.Max)
-	end
-
-	------------------
-
-	local function GetMass(Motor, Data)
-		local SizePerc = Data.CompSize ^ 2
+	local function GetMass(Motor, Size)
+		local SizePerc = Size ^ 2
 		return math.Round(math.max(Motor.Mass * SizePerc, 5), 1)
 	end
 
-	local function UpdateMotor(Entity, Data, Class, Motor)
-		local Model		= Motor.Model
-		local Size		= Data.CompSize
+	function ENT.ACF_CheckSpawnLimit(Player)
+		return Player:CheckLimit("_acf_turret")
+	end
 
-		Entity:SetScaledModel(Model)
-		Entity:SetScale(Size)
-
-		Entity.ACF.Model	= Model
-		Entity.Name			= Motor.Name
-		Entity.ShortName	= Motor.ID
-		Entity.EntType		= Class.Name
-		Entity.ClassData	= Class
-		Entity.Class		= Class.ID
-		Entity.CompSize		= Size
-		Entity.Motor		= Data.Motor
-		Entity.Active		= true
-		Entity.SoundPath	= Motor.Sound
-		Entity.DefaultSound	= Motor.Sound
-
-		Entity.Torque		= Class.GetTorque(Motor, Size)
-		Entity.Teeth		= Data.Teeth
-		Entity.Efficiency	= Motor.Efficiency
-		Entity.Speed		= Motor.Speed
-		Entity.Accel		= Motor.Accel
-		Entity.ValidPlacement	= false
-
-		Entity.ScaledArmor	= math.max(math.Round(5 * (Size ^ 1.2), 1), 2)
-
-		WireIO.SetupOutputs(Entity, Outputs, Data, Class, Motor)
-
-		Entity:SetNWString("WireName", "ACF " .. Entity.Name)
-		Entity:SetNWString("Class", Entity.Class)
-
-		for _, v in ipairs(Entity.DataStore) do
-			Entity[v] = Data[v]
+	function ENT:ACF_PostSpawn(Player)
+		if IsValid(Player) then
+			Player:AddCount("_acf_turret", self)
 		end
 
-		ACF.Activate(Entity, true)
-
-		Entity.DamageScale	= math.max((Entity.ACF.Health / (Entity.ACF.MaxHealth * 0.75)) - 0.25 / 0.75, 0)
-
-		Contraption.SetMass(Entity, GetMass(Motor, Data))
+		ACF.Hints.Set(self, "turret_motor_no_drive", true)
 	end
 
-	function ACF.MakeTurretMotor(Player, Pos, Angle, Data)
-		VerifyData(Data)
+	function ENT:ACF_PreSpawn(_, _, _, Data)
+		self.ACF = {}
 
-		local Class = Classes.GetGroup(Turrets, Data.Motor)
-		local Limit	= Class.LimitConVar.Name
+		local Sel   = Data and Data.Motor
+		local Class = Classes.GetTypeByName(Sel and Sel.Type or DefaultType) or Classes.GetTypeByName(DefaultType)
 
-		if not Player:CheckLimit(Limit) then return end
-
-		local Motor	= Turrets.GetItem(Class.ID, Data.Motor)
-
-		local CanSpawn	= HookRun("ACF_PreSpawnEntity", "acf_turret_motor", Player, Data, Class, Motor)
-
-		if CanSpawn == false then return end
-
-		local Entity = ents.Create("acf_turret_motor")
-
-		if not IsValid(Entity) then return end
-
-		Player:AddCleanup(Class.Cleanup, Entity)
-		Player:AddCount(Limit, Entity)
-
-		Entity.ACF				= {}
-
-		Contraption.SetModel(Entity, Motor.Model)
-
-		Entity:SetAngles(Angle)
-		Entity:SetPos(Pos)
-		Entity:Spawn()
-
-		Entity.DataStore		= Entities.GetArguments("acf_turret_motor")
-
-		UpdateMotor(Entity, Data, Class, Motor)
-
-		HookRun("ACF_OnSpawnEntity", "acf_turret_motor", Entity, Data, Class, Motor)
-
-		return Entity
+		self:SetScaledModel(Class.Model)
 	end
 
-	Entities.Register("acf_turret_motor", ACF.MakeTurretMotor, "Motor", "CompSize", "Teeth")
+	function ENT:ACF_PostUpdateEntityData()
+		local Motor = self:ACF_GetUserVar("Motor")
+		local Class = Motor:GetType()
+		local Group = Classes.GetBaseClass(Class)
+		local Size  = self:ACF_GetUserVar("CompSize")
+		local Teeth = self:ACF_GetUserVar("Teeth")
+		local Model = Motor.Model
 
-	function ENT:Update(Data)
-		VerifyData(Data)
+		self:SetScaledModel(Model)
+		self:SetScale(Size)
 
-		local Class = Classes.GetGroup(Turrets, Data.Motor)
-		local Motor	= Turrets.GetItem(Class.ID, Data.Motor)
-		local OldClass	= self.ClassData
+		self.ACF.Model      = Model
+		self.Name           = Motor.Name
+		self.ShortName      = Motor.ID
+		self.EntType        = Group.Name
+		self.Class          = Group.ID
+		self.CompSize       = Size
+		self.Motor          = Motor.ID
+		self.Active         = true
+		self.SoundPath      = Motor.Sound
+		self.DefaultSound   = Motor.Sound
 
-		local CanUpdate, Reason	= HookRun("ACF_PreUpdateEntity", "acf_turret_motor", self, Data, Class, Motor)
+		self.Torque         = Group.GetTorque(Motor, Size)
+		self.Teeth          = Teeth
+		self.Efficiency     = Motor.Efficiency
+		self.Speed          = Motor.Speed
+		self.Accel          = Motor.Accel
+		self.ValidPlacement = false
 
-		if CanUpdate == false then return CanUpdate, Reason end
+		self.ScaledArmor    = math.max(math.Round(5 * (Size ^ 1.2), 1), 2)
 
-		HookRun("ACF_OnEntityLast", "acf_turret_motor", self, OldClass)
+		self:ACF_SetEntityName("ACF " .. self.Name)
+		self:SetNWString("Class", self.Class)
 
-		ACF.SaveEntity(self)
+		-- ACF.Activate(self, true) is invoked automatically by ACF_UpdateEntityData after this.
 
-		UpdateMotor(self, Data, Class, Motor)
+		local Health    = self.ACF.Health
+		local MaxHealth = self.ACF.MaxHealth
+		self.DamageScale = (Health and MaxHealth) and math.max((Health / (MaxHealth * 0.75)) - 0.25 / 0.75, 0) or 1
 
-		ACF.RestoreEntity(self)
-
-		HookRun("ACF_OnUpdateEntity", "acf_turret_motor", self, Data, Class, Motor)
+		Contraption.SetMass(self, GetMass(Motor, Size))
 
 		if IsValid(self.Turret) then
 			self.Turret:UpdateTurretSlew()
 			self:ValidatePlacement()
 		end
-
-		return true, "Motor updated successfully!"
 	end
 end
 
@@ -173,11 +94,11 @@ do	-- Metamethods and other important stuff
 				if self.Active then
 					State:AddKeyValue("Status", "Active")
 				else
-					State:AddError("Status: " .. self.InactiveReason)
+					State:AddError("Inactive")
 				end
 				State:AddKeyValue("Linked to", tostring(self.Turret))
 			else
-				State:AddError("Inactive: Not linked to a turret drive!")
+				State:AddError("Inactive")
 			end
 
 			State:AddKeyValue("Torque", ("%G Nm"):format(self.Torque))
@@ -187,13 +108,13 @@ do	-- Metamethods and other important stuff
 
 	do	-- ACF Funcs
 		function ENT:Enable()
-			self:SetActive(true, "")
+			self:SetActive(true)
 			self:UpdateOverlay()
 		end
 
 		function ENT:Disable()
 			self.Active	= false
-			self:SetActive(false, "")
+			self:SetActive(false)
 			self:UpdateOverlay()
 		end
 
@@ -209,30 +130,15 @@ do	-- Metamethods and other important stuff
 			if self.Turret then self.Turret:UpdateTurretSlew() end
 		end
 
-		function ENT:ACF_Activate(Recalc)
-			local PhysObj	= self.ACF.PhysObj
-			local Area		= PhysObj:GetSurfaceArea() * ACF.InchToCmSq
-			local Armour	= self.ScaledArmor
-			local Health	= Area / ACF.Threshold
-			local Percent	= 1
-
-			if Recalc and self.ACF.Health and self.ACF.MaxHealth then
-				Percent = self.ACF.Health / self.ACF.MaxHealth
-			end
-
-			self.ACF.Area		= Area
-			self.ACF.Health		= Health * Percent
-			self.ACF.MaxHealth	= Health
-			self.ACF.Armour		= Armour * (0.5 + Percent * 0.5)
-			self.ACF.MaxArmour	= Armour
-			self.ACF.Type		= "Prop"
-		end
-
-		function ENT:SetActive(Active, Reason)
+		function ENT:SetActive(Active)
 			self.Active = Active
-			self.InactiveReason = Reason
 
 			self:UpdateOverlay(true)
+		end
+
+		-- Placement only matters once the motor drives a turret
+		function ENT:ACF_ShowRequirements()
+			return IsValid(self.Turret)
 		end
 
 		function ENT:CFW_OnParentedTo(_, _)
@@ -240,50 +146,45 @@ do	-- Metamethods and other important stuff
 		end
 
 		function ENT:ValidatePlacement()
-			self.ValidPlacement = true
-
-			if not IsValid(self.Turret) then self.ValidPlacement = false self:SetActive(false, "") return end
-
-			if not IsValid(self:GetParent()) then
-				self.ValidPlacement = false
-				self:SetActive(false, "Must be parented!")
-				return
-			end
-
 			local Turret = self.Turret
-			local LocPos	= Turret:OBBCenter() + Turret:WorldToLocal(self:LocalToWorld(self:OBBCenter()))
-			local MaxDist	= (((Turret.TurretData.RingSize / 2) * 1.2) + 12 + self.CompSize * 7.5) ^ 2
-			local LocDist	= Vector(LocPos.x, LocPos.y, 0):Length2DSqr()
 
-			if LocDist > MaxDist then
-				self.ValidPlacement = false
-				self:SetActive(false, "Too far from ring!")
-				return
-			end
+			if not IsValid(Turret) then self.ValidPlacement = false self:SetActive(false) return end
 
-			if math.abs(LocPos.z) > ((Turret.TurretData.RingHeight * 1.5) + 12) then
-				self.ValidPlacement = false
-				self:SetActive(false, "Too far above/below ring!")
-				return
-			end
+			local Parent     = self:GetParent()
+			local RingParent = Turret:GetParent()
+			local LocPos     = Turret:OBBCenter() + Turret:WorldToLocal(self:LocalToWorld(self:OBBCenter()))
+			local MaxDist    = (((Turret.TurretData.RingSize / 2) * 1.2) + 12 + self.CompSize * 7.5) ^ 2
+			local LocDist    = Vector(LocPos.x, LocPos.y, 0):Length2DSqr()
 
-			if (IsValid(Turret:GetParent()) and self:GetParent() ~= Turret:GetParent()) and (self:GetParent() ~= Turret) then
-				self.ValidPlacement = false
-				self:SetActive(false, "Must be parented to (or share parent with) the ring!")
-				return
-			end
+			local Height     = math.abs(LocPos.z)
+			local MaxHeight  = (Turret.TurretData.RingHeight * 1.5) + 12
+			-- Where LocPos is zero, in the ring's frame, for drawing the allowed area
+			local Center     = -Turret:OBBCenter()
+			local Radius     = math.sqrt(MaxDist)
+
+			local Parented = self:SetRequirement("turret_motor_parent", IsValid(Parent) and (Parent == Turret or not IsValid(RingParent) or Parent == RingParent), { Turret = Turret })
+			local NearRing = self:SetRequirement("turret_motor_near_ring", LocDist <= MaxDist, { Turret = Turret, Center = Center, Radius = Radius, Distance = math.sqrt(LocDist) })
+			local Level    = self:SetRequirement("turret_motor_ring_height", Height <= MaxHeight, { Turret = Turret, Center = Center, Radius = Radius, Height = Height, Limit = MaxHeight })
+
+			self.ValidPlacement = Parented and NearRing and Level
+
+			if not self.ValidPlacement then self:SetActive(false) end
 		end
 
 		function ENT:IsActive()
 			if self.Disabled then return false end
+
+			local Percent = self.ACF.Health / self.ACF.MaxHealth * 100
+			local Healthy = self:SetRequirement("component_health", Percent > 25, { Percent = math.floor(Percent) })
+
 			if self.ValidPlacement == false then return false end
 
-			if (self.ACF.Health / self.ACF.MaxHealth) <= 0.25 then
-				self:SetActive(false, "Too damaged!")
+			if not Healthy then
+				self:SetActive(false)
 				return false
 			end
 
-			if self.Active == false then self:SetActive(true, "") end
+			if self.Active == false then self:SetActive(true) end
 			return true
 		end
 

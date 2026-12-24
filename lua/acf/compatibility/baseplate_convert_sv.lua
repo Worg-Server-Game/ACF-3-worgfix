@@ -71,6 +71,21 @@ local function DimToModel(x, y, z)
     return Model .. ".mdl"
 end
 
+--- Returns the entities a conversion of Target removes and pastes back, by EntIndex.
+function ACF.GetConversionEntities(Target)
+    local EntsByIndex = {}
+    local Contraption = Target:CFW_GetContraption()
+    if Contraption then
+        -- Save everything including turrets through contraption data
+        for ent, _ in pairs(Contraption.ents) do EntsByIndex[ent:EntIndex()] = ent end
+    else
+        -- Otherwise, just the baseplate entity
+        EntsByIndex[Target:EntIndex()] = Target
+    end
+
+    return EntsByIndex
+end
+
 function ACF.ConvertBaseplate(Player, Target)
     if not AdvDupe2 then return false, "Advanced Duplicator 2 is not installed" end
 
@@ -92,16 +107,8 @@ function ACF.ConvertBaseplate(Player, Target)
     local AMi, AMa = PhysObj:GetAABB()
     local BoxSize = AMa - AMi
 
-    -- Determine which entities to area copy
-    local EntsByIndex = {}
-    local Contraption = Target:CFW_GetContraption()
-    if Contraption then
-        -- Save everything including turrets through contraption data
-        for ent, _ in pairs(Contraption.ents) do EntsByIndex[ent:EntIndex()] = ent end
-    else
-        -- Otherwise, just the baseplate entity
-        EntsByIndex[Target:EntIndex()] = Target
-    end
+    local EntsByIndex, Error = ACF.GetConversionEntities(Target)
+    if not EntsByIndex then return false, Error end
 
     -- Perform the area copy and retrieve the dupe table
     local Entities, Constraints = AdvDupe2.duplicator.AreaCopy(Player, EntsByIndex, vector_origin, false)
@@ -152,8 +159,9 @@ function ACF.ConvertBaseplate(Player, Target)
         Baseplate.Class = "prop_physics"
         Baseplate.Model = Model
         Baseplate.ACF_UserData = nil
-        Baseplate.EntityMods.LuaSeatID = nil
-        if IsValid(Target.Pod) then Entities[Target.Pod:EntIndex()] = nil end
+
+        local Pod = Target:ACF_GetUserVar("Seat")
+        if IsValid(Pod) then Entities[Pod:EntIndex()] = nil end
     end
 
     -- Delete everything now

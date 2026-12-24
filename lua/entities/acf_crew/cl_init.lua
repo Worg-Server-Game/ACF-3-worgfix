@@ -1,5 +1,11 @@
 include("shared.lua")
-local CrewPoses = ACF.Classes.CrewPoses
+
+local Classes = ACF.Classes
+
+-- Crew poses are V2 (ACF.CrewPoses.*) addressed by short id (the FQN suffix).
+local function GetCrewPose(ID)
+	return Classes.GetSubtypeByName("ACF.CrewPoses.BaseCrewPose", "ACF.CrewPoses." .. tostring(ID))
+end
 
 -- Deals with crew linking to non crew entities
 net.Receive("ACF_Crew_Links", function()
@@ -44,25 +50,34 @@ net.Receive("ACF_Crew_Spawn", function()
 	Ent:CreateCrewHolo(PoseID)
 end)
 
+local DefaultPlayerModel = "models/player/dod_german.mdl"
+
 function ENT:CreateCrewHolo(PoseID)
-	local ClassData = CrewPoses.Get(PoseID)
-	if self.CrewHolo then self.CrewHolo:Remove() end -- Remove existing crew holo if it exists
+	local ClassData = GetCrewPose(PoseID)
+	if IsValid(self.CrewHolo) then self.CrewHolo:Remove() end -- Remove existing crew holo if it exists
+	self.CrewHolo = nil
 	if not ClassData then return end
-	self.CrewHolo = ClientsideModel(self.PlayerModel)
+
+	-- ClientsideModel gives nil for bad model paths
+	local Holo = ClientsideModel(self.PlayerModel or DefaultPlayerModel)
+	if not IsValid(Holo) then Holo = ClientsideModel(DefaultPlayerModel) end
+	if not IsValid(Holo) then return end
+
+	self.CrewHolo = Holo
 	self.CrewHolo:SetPos(self:LocalToWorld(ClassData.Position))
 	self.CrewHolo:SetAngles(self:LocalToWorldAngles(ClassData.Angle))
 	self.CrewHolo:Spawn()
 	self.CrewHolo:SetBodyGroups(self.PlayerModelBodygroups)
 	self.CrewHolo:SetSkin(self.PlayerModelSkin)
 	self.CrewHolo:SetParent(self)
-	self.CrewHolo:ResetSequence(self.CrewHolo:LookupSequence(ClassData.ID))
+	self.CrewHolo:ResetSequence(self.CrewHolo:LookupSequence(ClassData.Sequence))
 	self.CrewHolo:SetCycle(0)
 	self.CrewHolo:SetPlaybackRate(1)
 end
 
 -- Remove crew holo when the crew entity is removed
 function ENT:OnRemove()
-	if self.CrewHolo then self.CrewHolo:Remove() end
+	if IsValid(self.CrewHolo) then self.CrewHolo:Remove() end
 end
 
 -- Initialize the crew holo if it doesn't already exist (PVS stuff)

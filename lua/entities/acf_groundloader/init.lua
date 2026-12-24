@@ -7,14 +7,12 @@ local StillTimeToLink            = 6 -- Must be relatively still for X seconds t
 local DistanceTravelledTolerance = 2
 local function TimeToBeLoadableAgain() return math.random(30, 45) end
 
-ENT.ACF_Limit = 2
 -- dbg cant be set in the same statement because shouldDbg isnt true until after that statement - hence the semicolon separator
 local shouldDbg, dbg = false; dbg = shouldDbg and function(...) print(...) end or function() end
 
 local ACF      		= ACF
 local Clock         = ACF.Utilities.Clock
-local Classes  		= ACF.Classes
-local Entities 		= Classes.Entities
+local Damage        = ACF.Damage
 local Utilities   	= ACF.Utilities
 local WireIO      	= Utilities.WireIO
 
@@ -41,16 +39,9 @@ function ENT:ACF_PreSpawn(_, _, _, _)
 	ACF.Contraption.SetModel(self, "models/props_vehicles/generatortrailer01.mdl")
 end
 
-function ENT:PreEntityCopy()
-	if IsValid(self.Pod) then
-		duplicator.StoreEntityModifier(self, "LuaSeatID", {self.Pod:EntIndex()})
-	end
-end
-
 function ENT:ACF_PostSpawn(_, _, _, ClientData)
 	ACF.Contraption.SetMass(self, 200)
 	WireIO.SetupOutputs(self, Outputs, ClientData)
-	WireLib.TriggerOutput(self, "Entity", self)
 
 	self.TrackedRacks  = {}
 	self.TrackData = {}
@@ -128,7 +119,7 @@ do
 
 	function RackTrackData:IsComplete() return self.Complete end
 
-	function RackTrackData:TryLink(Crates)
+	function RackTrackData:TryLink(Crates, Efficiency)
 		local Rack = self.Rack
 		if not IsValid(Rack) then return end
 
@@ -165,7 +156,7 @@ do
 						end
 					end
 				end
-				Rack:SetLoadModOverride(1.0)
+				Rack:SetLoadModOverride(Efficiency)
 				return true
 			end
 		end
@@ -226,17 +217,35 @@ function ENT:CheckOnTrackedRacks(_)
 	if not TrackedRacks then return end
 	if not TrackData then return end
 	if not self.CanLoadRacks then return end
+	if ACF.IsDestroyed(self) then return end
 
 	local Crates = self:ACF_GetUserVar("LinkedAmmoCrates")
+	local Efficiency = self.ACF.Health / self.ACF.MaxHealth
 
 	for _, State in pairs(TrackData) do
-		State:TryLink(Crates)
+		State:TryLink(Crates, Efficiency)
 	end
 end
 
 function ENT:SetStatus(Status)
 	self.Status = Status
 	self:UpdateOverlay()
+end
+
+function ENT:ACF_OnDamage(DmgResult, DmgInfo)
+	local HitRes = Damage.doPropDamage(self, DmgResult, DmgInfo)
+
+	if ACF.IsDestroyed(self) then
+		for Rack in pairs(self.TrackData) do
+			if IsValid(Rack) then
+				Rack:SetLoadModOverride(nil)
+			end
+		end
+
+		self:SetStatus("Destroyed")
+	end
+
+	return HitRes
 end
 
 function ENT:ACF_UpdateOverlayState(State)
@@ -252,6 +261,4 @@ function ENT:ACF_PostMenuSpawn()
 	self:SetAngles(self:GetAngles() + Angle(0, -90, 0))
 end
 
-function ENT:GetCost() return 15 end
-
-Entities.Register()
+function ENT:GetCost() return ACF.GroundLoaderCost end

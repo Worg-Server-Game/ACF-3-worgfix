@@ -5,6 +5,7 @@ do
     -- Maintain a record in the contraption of its current baseplate
     hook.Add("cfw.contraption.created", "ACF_CFW_Indexing", function(contraption)
         contraption.ACF_EntitiesCount = 0
+        contraption.ACF_Entities      = {}
     end)
 
     hook.Add("cfw.contraption.entityAdded", "ACF_CFW_Indexing", function(contraption, ent)
@@ -27,6 +28,7 @@ do
 
         if ent.IsACFEntity then
             contraption.ACF_EntitiesCount = math.max(0, contraption.ACF_EntitiesCount + 1)
+            contraption.ACF_Entities[ent] = true
             hook.Run("ACF_OnPostACFEntityAddedToContraption", contraption, ent)
         end
     end)
@@ -40,6 +42,7 @@ do
 
         if ent.IsACFEntity then
             contraption.ACF_EntitiesCount = math.max(0, contraption.ACF_EntitiesCount - 1)
+            contraption.ACF_Entities[ent] = nil
         end
     end)
 end
@@ -55,25 +58,25 @@ do
     function CONTRAPTION:ACF_GetContraptionType()
         local Baseplate = self.ACF_Baseplate
         if not IsValid(Baseplate) then return "" end -- We have no way of knowing...
-        return Baseplate:ACF_GetUserVar("BaseplateType").ID
+        return ACF.Classes.GetTypeName(Baseplate:ACF_GetUserVar("BaseplateType"):GetType())
     end
 
     function CONTRAPTION:ACF_IsGroundVehicle()
         local Baseplate = self.ACF_Baseplate
         if not IsValid(Baseplate) then return false end -- We have no way of knowing...
-        return Baseplate:ACF_GetUserVar("BaseplateType").ID == "GroundVehicle"
+        return ACF.Classes.GetTypeName(Baseplate:ACF_GetUserVar("BaseplateType"):GetType()) == "ACF.Baseplates.GroundVehicle"
     end
 
     function CONTRAPTION:ACF_IsAircraft()
         local Baseplate = self.ACF_Baseplate
         if not IsValid(Baseplate) then return false end -- We have no way of knowing...
-        return Baseplate:ACF_GetUserVar("BaseplateType").ID == "Aircraft"
+        return ACF.Classes.GetTypeName(Baseplate:ACF_GetUserVar("BaseplateType"):GetType()) == "ACF.Baseplates.Aircraft"
     end
 
     function CONTRAPTION:ACF_IsRecreational()
         local Baseplate = self.ACF_Baseplate
         if not IsValid(Baseplate) then return false end -- We have no way of knowing...
-        return Baseplate:ACF_GetUserVar("BaseplateType").ID == "Recreational"
+        return ACF.Classes.GetTypeName(Baseplate:ACF_GetUserVar("BaseplateType"):GetType()) == "ACF.Baseplates.Recreational"
     end
 
     -- todo

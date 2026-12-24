@@ -1,12 +1,46 @@
 DEFINE_BASECLASS("acf_base_simple")
 
-ENT.PrintName     = "ACF Controller"
-ENT.WireDebugName = "ACF Controller"
-ENT.PluralName    = "ACF Controllers"
-ENT.IsACFController = true
 ENT.ACF_InvisibleToBallistics = true
 
-cleanup.Register("acf_controller")
+-- Number of Gun1/Gun2/Gun3 slots, shared by every module that iterates or looks up weapons by slot
+ENT.NUM_WEAPONS = 3
+
+function ENT:GetWeapon(Slot)
+	local Getter = self["GetGun" .. Slot]
+	if not Getter then return NULL end
+
+	local Gun = Getter(self)
+
+	return IsValid(Gun) and Gun.IsACFWeapon and Gun or NULL
+end
+
+-- The controller's live settings are NetworkVars (see below). AIOUseDefaults is a request for the default
+-- config, applied by init.lua's ACF_OnVerifyClientData on spawn (always true from the menu, matching the
+-- previous behavior).
+ACF.Entities.AutoRegister(2026111701, function()
+	MENU_FIELD("Boolean", "AIOUseDefaults", {Title = "#acf.menu.fields.acf_controller.aio_use_defaults", Default = true})
+
+	LINKED_ENTITY_FIELD("Seat",             {AcceptableClasses = {prop_vehicle_prisoner_pod = true}})
+	LINKED_ENTITY_FIELD("Baseplate",        {AcceptableClasses = {acf_baseplate = true}})
+	LINKED_ENTITY_FIELD("Gearbox",          {AcceptableClasses = {acf_gearbox = true}})
+	LINKED_ENTITY_FIELD("TurretComputer",   {AcceptableClasses = {acf_turret_computer = true}})
+	LINKED_ENTITY_FIELD("GuidanceComputer", {AcceptableClasses = {acf_computer = true}})
+	LINKED_ENTITY_FIELD("Radar",            {AcceptableClasses = {acf_radar = true, acf_irst = true}})
+
+	LINKED_ENTITY_ARRAY_FIELD("SteerPlates", {AcceptableClasses = {prop_physics = true}})
+	LINKED_ENTITY_ARRAY_FIELD("Turrets",     {AcceptableClasses = {acf_turret = true}})
+	LINKED_ENTITY_ARRAY_FIELD("Guns",        {AcceptableClasses = {acf_gun = true}})
+	LINKED_ENTITY_ARRAY_FIELD("Racks",       {AcceptableClasses = {acf_rack = true}})
+	LINKED_ENTITY_ARRAY_FIELD("Receivers",   {AcceptableClasses = {acf_receiver = true}})
+
+	-- Saved from and restored to the network vars with the same names
+	FIELD("Entity", "Gun1")
+	FIELD("Entity", "Gun2")
+	FIELD("Entity", "Gun3")
+	FIELD("Entity", "Cam1Parent")
+	FIELD("Entity", "Cam2Parent")
+	FIELD("Entity", "Cam3Parent")
+end, "Controller", "Controllers")
 
 ENT.Editable = true
 function ENT:SetupDataTables()
@@ -21,8 +55,7 @@ function ENT:SetupDataTables()
 	self:NetworkVar( "Bool", "ForceCarSteering", { KeyName = "forceawd", Edit = { type = "Bool", order = 108, category = "Miscellaneous", tooltip = "Override to consider mobility as all wheel drive"  } } )
 	self:NetworkVar( "Float", "ReloadAngle", { KeyName = "reloadangle", Edit = { type = "Float", order = 109, category = "Miscellaneous", min = -30, max = 30, tooltip = "If nonzero, Elevates the primary weapon to this angle when loading" } } )
 	self:NetworkVar( "Float", "ReloadAngleHorizontal", { KeyName = "reloadangle2", Edit = { type = "Float", order = 110, category = "Miscellaneous", min = -30, max = 30, tooltip = "If nonzero, Rotates the primary weapon to this angle when firing" } } )
-	self:NetworkVar( "Float", "SmokeFuse", { KeyName = "smokefuse", Edit = { type = "Float", order = 111, category = "Miscellaneous", min = 0, max = 1, tooltip = "IF nonzero, airburst fuse time in seconds for smoke launchers" } } )
-	self:NetworkVar( "Float", "FireDelay", { KeyName = "firedelay", Edit = { type = "Float", order = 112, category = "Miscellaneous", min = 0, max = 5, tooltip = "Fallback fire delay if non can be found (e.g. missiles)" } } )
+	self:NetworkVar( "Bool", "DisableTurretLock", { KeyName = "disableturretlock", Edit = { type = "Bool", order = 111, category = "Miscellaneous", tooltip = "Disables the turret lock toggle, keeping turrets always active while in the seat instead of toggled with Reload" } } )
 
 	self:NetworkVar( "Float", "ZoomSpeed", { KeyName = "zoomspeed", Edit = { type = "Float", order = 200, category = "Camera Settings", min = 0.001, max = 90, tooltip = "FOV zoom rate with scroll"  } } )
 	self:NetworkVar( "Float", "ZoomMin", { KeyName = "zoommin", Edit = { type = "Float", order = 201, category = "Camera Settings" , min = 0.001, max = 90, tooltip = "FOV when zoomed in (closer to 0)"  } } )
@@ -40,10 +73,23 @@ function ENT:SetupDataTables()
 	self:NetworkVar( "Vector", "Cam3Offset", { KeyName = "cam3offset", Edit = { type = "Generic", order = 307, category = "Camera Specific Settings", tooltip = "Offset for third camera" } } )
 	self:NetworkVar( "Int", "Cam3Orbit", { KeyName = "cam3orbit", Edit = { type = "Float", order = 308, category = "Camera Specific Settings" , min = 0, max = 400, tooltip = "Orbit distance for third camera" } } )
 	self:NetworkVar( "Entity", "Cam3Parent", { KeyName = "cam3parent", Edit = { type = "Entity", order = 309, category = "Camera Specific Settings", tooltip = "Parent for third camera (defaults to vehicle)" } } )
+	self:NetworkVar( "Entity", "Gun1", { KeyName = "gun1", Edit = { type = "Entity", order = 500, category = "Weapon Settings", tooltip = "Primary weapon (auto-detected if unset)" } } )
+	self:NetworkVar( "Entity", "Gun2", { KeyName = "gun2", Edit = { type = "Entity", order = 501, category = "Weapon Settings", tooltip = "Secondary weapon (auto-detected if unset)" } } )
+	self:NetworkVar( "Entity", "Gun3", { KeyName = "gun3", Edit = { type = "Entity", order = 502, category = "Weapon Settings", tooltip = "Tertiary weapon, e.g. a rack (auto-detected if unset)" } } )
+	self:NetworkVar( "Bool", "LockWeaponSlots", { KeyName = "lockweaponslots", Edit = { type = "Bool", order = 503, category = "Weapon Settings", tooltip = "Locks Gun1/2/3 as set above, disabling auto-detection of newly linked weapons" } } )
+	self:NetworkVar( "Bool", "EnableFCS", { KeyName = "enablefcs", Edit = { type = "Bool", order = 504, category = "Weapon Settings", tooltip = "Enables drop and drift compensation." } } )
+	self:NetworkVar( "Bool", "EnableTimeFuse", { KeyName = "enabletimefuse", Edit = { type = "Bool", order = 505, category = "Weapon Settings", tooltip = "Sets the primary weapon's Fuze wire input to the FCS's computed travel time" } } )
+	self:NetworkVar( "Float", "SmokeFuse", { KeyName = "smokefuse", Edit = { type = "Float", order = 506, category = "Weapon Settings", min = 0, max = 1, tooltip = "IF nonzero, airburst fuse time in seconds for smoke launchers" } } )
+	self:NetworkVar( "Float", "SmokeDelay", { KeyName = "smokedelay", Edit = { type = "Float", order = 507, category = "Weapon Settings", min = 0, max = 5, tooltip = "If nonzero, overrides the fire delay for smoke launchers/countermeasures" } } )
+	self:NetworkVar( "Float", "Fire1Delay", { KeyName = "fire1delay", Edit = { type = "Float", order = 508, category = "Weapon Settings", min = 0, max = 5, tooltip = "If nonzero, overrides Gun1's fire delay (e.g. missiles)" } } )
+	self:NetworkVar( "Float", "Fire2Delay", { KeyName = "fire2delay", Edit = { type = "Float", order = 509, category = "Weapon Settings", min = 0, max = 5, tooltip = "If nonzero, overrides Gun2's fire delay (e.g. missiles)" } } )
+	self:NetworkVar( "Float", "Fire3Delay", { KeyName = "fire3delay", Edit = { type = "Float", order = 510, category = "Weapon Settings", min = 0, max = 5, tooltip = "If nonzero, overrides Gun3's fire delay (e.g. missiles)" } } )
+
 	self:NetworkVar( "Int", "HUDType", { KeyName = "hudtype", Edit = { type = "Combo", order = 400, category = "HUD Settings", values = {Minimal = 0, Sosna = 1, Leopard = 2}, tooltip = "HUD style" } } )
 	self:NetworkVar( "Float", "HUDScale", { KeyName = "hudscale", Edit = { type = "Float", order = 401, category = "HUD Settings", min = 0, max = 3, tooltip = "HUD scale" } } )
 	self:NetworkVar( "Vector", "HUDColor", { KeyName = "hudcolor", Edit = { type = "VectorColor", order = 402, category = "HUD Settings", tooltip = "HUD color" } } )
 	self:NetworkVar( "Vector", "HUDColor2", { KeyName = "hudcolor2", Edit = { type = "VectorColor", order = 403, category = "HUD Settings", tooltip = "HUD color 2 (for peripherals)" } } )
+	self:NetworkVar( "String", "HUDMaterial", { KeyName = "hudmaterial", Edit = { type = "String", order = 404, category = "HUD Settings", tooltip = "If set, draws this material as a fullscreen HUD overlay instead of the built in HUD (saves performance)" } } )
 
 	self:NetworkVar( "Int", "ThrottleIdle", { KeyName = "throttleidle", Edit = { type = "Int", order = 600, category = "Drivetrain Settings", min = 0, max = 100, tooltip = "If nonzero, engines are throttled to this value forever" } } )
 	self:NetworkVar( "Int", "SpeedUnit", { KeyName = "speedunit", Edit = { type = "Combo", order = 601, category = "Drivetrain Settings", values = {KPH = 0, MPH = 1}, tooltip = "Unit speed should be displayed in" } } )
@@ -51,8 +97,8 @@ function ENT:SetupDataTables()
 
 	self:NetworkVar( "Int", "BrakeEngagement", { KeyName = "brakeengagement", Edit = { type = "Combo", order = 701, category = "Brake Settings", values = {Manual = 0, Automatic = 1}, tooltip = "How the brake is used to stop" } } )
 	self:NetworkVar( "Int", "DisableWeldBrake", { KeyName = "disableweldbrake", Edit = { type = "Bool", order = 702, category = "Brake Settings", tooltip = "Disables weld brake and only uses ACF brakes to stop the vehicle (useful for very light cars)"  } } )
-	self:NetworkVar( "Int", "BrakeStrength", { KeyName = "brakestrength", Edit = { type = "Int", order = 703, category = "Brake Settings", min = 0.001, max = 1000, tooltip = "Brake strength (at low speed) (used as steer angle for cars)"  } } )
-	self:NetworkVar( "Int", "BrakeStrengthTop", { KeyName = "brakestrengthtop", Edit = { type = "Int", order = 704, category = "Brake Settings", min = 0.001, max = 1000, tooltip = "Brake strength (at top speed) (used as steer angle for cars)"  } } )
+	self:NetworkVar( "Int", "BrakeStrength", { KeyName = "brakestrength", Edit = { type = "Int", order = 703, category = "Brake Settings", min = 0.001, max = 1000, tooltip = "Brake strength (at low speed)"  } } )
+	self:NetworkVar( "Int", "BrakeStrengthTop", { KeyName = "brakestrengthtop", Edit = { type = "Int", order = 704, category = "Brake Settings", min = 0.001, max = 1000, tooltip = "Brake strength (at top speed)"  } } )
 	self:NetworkVar( "Int", "SpeedLow", { KeyName = "speedlow", Edit = { type = "Int", order = 705, category = "Brake Settings", min = 0.001, max = 1000, tooltip = "low speed for brake setting"  } } )
 	self:NetworkVar( "Int", "SpeedTop", { KeyName = "speedtop", Edit = { type = "Int", order = 706, category = "Brake Settings", min = 0.001, max = 1000, tooltip = "top speed for brake setting"  } } )
 
@@ -60,11 +106,13 @@ function ENT:SetupDataTables()
 	self:NetworkVar( "Int", "ShiftMinRPM", { KeyName = "shiftminrpm", Edit = { type = "Int", order = 801, category = "Shifting Settings", min = 0, max = 10000, tooltip = "Shifts gear down at this RPM"  } } )
 	self:NetworkVar( "Int", "ShiftMaxRPM", { KeyName = "shiftmaxrpm", Edit = { type = "Int", order = 802, category = "Shifting Settings", min = 0, max = 10000, tooltip = "Shifts gear up at this RPM"  } } )
 
-	self:NetworkVar( "Float", "SteerPercent1", { KeyName = "steerpercent1", Edit = { type = "Float", order = 900, category = "Car Steering Settings", min = -1, max = 1, tooltip = "Percent of brake strength used to steer 1st wheel pair" } } )
-	self:NetworkVar( "Float", "SteerPercent2", { KeyName = "steerpercent2", Edit = { type = "Float", order = 901, category = "Car Steering Settings", min = -1, max = 1, tooltip = "Percent of brake strength used to steer 2nd wheel pair" } } )
-	self:NetworkVar( "Float", "SteerPercent3", { KeyName = "steerpercent3", Edit = { type = "Float", order = 902, category = "Car Steering Settings", min = -1, max = 1, tooltip = "Percent of brake strength used to steer 3rd wheel pair" } } )
-	self:NetworkVar( "Float", "SteerPercent4", { KeyName = "steerpercent4", Edit = { type = "Float", order = 903, category = "Car Steering Settings", min = -1, max = 1, tooltip = "Percent of brake strength used to steer 4th wheel pair" } } )
+	self:NetworkVar( "Float", "SteerPercent1", { KeyName = "steerpercent1", Edit = { type = "Float", order = 900, category = "Car Steering Settings", min = -1, max = 1, tooltip = "Percent of the steer angle used to steer 1st wheel pair" } } )
+	self:NetworkVar( "Float", "SteerPercent2", { KeyName = "steerpercent2", Edit = { type = "Float", order = 901, category = "Car Steering Settings", min = -1, max = 1, tooltip = "Percent of the steer angle used to steer 2nd wheel pair" } } )
+	self:NetworkVar( "Float", "SteerPercent3", { KeyName = "steerpercent3", Edit = { type = "Float", order = 902, category = "Car Steering Settings", min = -1, max = 1, tooltip = "Percent of the steer angle used to steer 3rd wheel pair" } } )
+	self:NetworkVar( "Float", "SteerPercent4", { KeyName = "steerpercent4", Edit = { type = "Float", order = 903, category = "Car Steering Settings", min = -1, max = 1, tooltip = "Percent of the steer angle used to steer 4th wheel pair" } } )
 	self:NetworkVar( "Float", "SteerRate", { KeyName = "steerrate", Edit = { type = "Float", order = 904, category = "Car Steering Settings", min = -45, max = 45, tooltip = "Speed wheels are steered at" } } )
+	self:NetworkVar( "Int", "SteerLow", { KeyName = "steerlow", Edit = { type = "Int", order = 905, category = "Car Steering Settings", min = 0, max = 1000, tooltip = "Steer angle at low speed" } } )
+	self:NetworkVar( "Int", "SteerTop", { KeyName = "steertop", Edit = { type = "Int", order = 906, category = "Car Steering Settings", min = 0, max = 1000, tooltip = "Steer angle at top speed" } } )
 end
 
 -- Thank you march (https://github.com/marchc1/imagestickers/blob/master/lua/imagestickers/properties.lua)

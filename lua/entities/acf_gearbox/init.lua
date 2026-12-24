@@ -7,7 +7,6 @@ include("shared.lua")
 
 local ACF         	 = ACF
 local Contraption 	 = ACF.Contraption
-local Compatibility  = ACF.Compatibility
 local Mobility    	 = ACF.Mobility
 local MobilityObj 	 = Mobility.Objects
 local Utilities   	 = ACF.Utilities
@@ -18,6 +17,7 @@ local abs         	 = math.abs
 local min         	 = math.min
 local max         	 = math.max
 local MaxDistance 	 = ACF.MobilityLinkDistance * ACF.MobilityLinkDistance
+local ANGLE_MARGIN   = 0.8 -- Share of the driveshaft angle limit past which a link is about to break
 
 local ENTITY         = FindMetaTable("Entity")
 local VECTOR         = FindMetaTable("Vector")
@@ -42,136 +42,63 @@ local function CalcWheel(Entity, Link, Wheel, SelfWorld)
 	if GearRatio == 0 then return 0 end
 
 	-- Reported BaseRPM is in angle per second and in the wrong direction, so we convert and add the gear ratio
-	return BaseRPM * GearRatio / -6
+	return BaseRPM / GearRatio / -6
 end
 
 do -- Spawn and Update functions -----------------------
-	local Classes   = ACF.Classes
-	local WireIO    = Utilities.WireIO
-	local Gearboxes = Classes.Gearboxes
-	local Entities  = Classes.Entities
+	local Classes = ACF.Classes
 
-	local Inputs = {
-		"Gear (Changes the current gear to the given value.)",
-		"Gear Up (Attempts to shift up the current gear.)",
-		"Gear Down (Attempts to shift down the current gear.)",
-	}
-	local Outputs = {
-		"Current Gear (Returns the gear currently in use.)",
-		"Ratio (Returns the current gear ratio, based on the current gear and final drive.)",
-		"Entity (The gearbox itself.) [ENTITY]"
-	}
+	-- Gearbox classes are identified by FQN; derive the legacy short id (e.g. "Manual-T") by stripping
+	-- the namespace prefix.
+	local function ShortName(Class)
+		local Name = Classes.GetTypeName(Class):gsub("^ACF%.Gearboxes%.", "")
+		return Name
+	end
 
-	local function VerifyData(Data)
-		if not Data.Gearbox then
-			Data.Gearbox = Data.Id or "2Gear-T"
+	-- Assembles the menu's flat Gear1..N / FinalDrive (Gear0) keys into the serialized Gears array,
+	-- applying the optional legacy-ratio conversion. The class' own VerifyData (automatic shift points,
+	-- CVT min/max RPM) runs afterwards. Runs on raw client/dupe data before serialization.
+	function ENT.ACF_OnVerifyClientData(ClientData)
+		local ID = ClientData.Gearbox
+		if istable(ID) then ID = ID.Type end
+
+		local Class = Classes.GetSubtypeByName("ACF.Gearboxes.BaseGearbox", ID)
+			or Classes.GetTypeByName("ACF.Gearboxes.2Gear-T")
+
+		if Class.CanSetGears and ClientData.GearAmount ~= nil then
+			local Requested = ACF.CheckNumber(ClientData.GearAmount, Class.Gears.Max)
+			ClientData.GearAmount = math.Clamp(math.Round(Requested), math.max(1, Class.Gears.Min), Class.Gears.Max)
 		end
 
-		local Class = Classes.GetGroup(Gearboxes, Data.Gearbox)
+		local MaxGears = Class.CanSetGears and (Class.MaxGear or ClientData.GearAmount or Class.Gears.Max) or Class.Gears.Max
 
-		-- Backwards compatibility for pre-scalable gearboxes
-		if not Class then
-			local AliasData = Compatibility.Gearboxes.CheckGroupItem(Data.Gearbox)
+		local Gears = istable(ClientData.Gears) and ClientData.Gears or {}
 
-			if AliasData then
-				Data.Gearbox = AliasData.ID
+		for I = 1, MaxGears do
+			local Gear = ACF.CheckNumber(Gears[I])
 
-				if AliasData.Overrides then
-					for K, V in pairs(AliasData.Overrides) do
-						Data[K] = V
-					end
-				end
-
-				local GroupID = Compatibility.Gearboxes.CheckGroup(AliasData.GroupID) or AliasData.GroupID
-				Class = Classes.GetGroup(Gearboxes, GroupID)
+			if not Gear then
+				Gear = ACF.CheckNumber(ClientData["Gear" .. I], I * 0.1)
+				ClientData["Gear" .. I] = nil
 			end
+
+			Gears[I] = math.Round(Gear, ACF.GearRatioDecimals)
 		end
 
-		if not Class then
-			Data.Gearbox = "2Gear-T"
-			Class = Classes.GetGroup(Gearboxes, "2Gear-T")
+		for I = MaxGears + 1, #Gears do Gears[I] = nil end
+
+		ClientData.Gears = Gears
+
+		local Final = ACF.CheckNumber(ClientData.FinalDrive)
+		if not Final then
+			Final = ACF.CheckNumber(ClientData.Gear0, 1)
+			ClientData.Gear0 = nil
 		end
 
-		local Gearbox = Gearboxes.GetItem(Class.ID, Data.Gearbox)
+		ClientData.FinalDrive = math.Round(Final, ACF.GearRatioDecimals)
 
-		do -- Scale verification
-			local GearboxScale = Gearbox and Gearbox.Scale or Data.GearboxScale
-
-			if GearboxScale then
-				Data.GearboxScale = Clamp(GearboxScale, ACF.GearboxMinSize, ACF.GearboxMaxSize)
-			end
-		end
-
-		-- If the previous dupe didn't specify, assume the gearbox is not legacy (false)
-		Data.GearboxLegacyRatio = tobool(Data.GearboxLegacyRatio)
-
-		-- Set by the menu and meant to be turned off so it's not repeatedly set in dupes
-		local ShouldConvertToLegacy = tobool(Data.GearboxConvertRatio)
-		if ShouldConvertToLegacy then Data.GearboxConvertRatio = false end
-
-		do -- Gears table verification
-			local Gears = Data.Gears
-
-			if not istable(Gears) then
-				Gears = { [0] = 0 }
-
-				Data.Gears = Gears
-			else
-				Gears[0] = 0
-			end
-
-			if Data.GearAmount then
-				Data.GearAmount = Clamp(math.Round(Data.GearAmount), Class.Gears.Min, Class.Gears.Max)
-			end
-
-			local MaxGears = Class.CanSetGears and (Gearbox.MaxGear or Data.GearAmount) or Class.Gears.Max
-
-			for I = 1, MaxGears do
-				local Gear = ACF.CheckNumber(Gears[I])
-
-				if not Gear then
-					Gear = ACF.CheckNumber(Data["Gear" .. I], I * 0.1)
-
-					Data["Gear" .. I] = nil
-				end
-
-				-- Invert pre-scalable gear ratios (and try not to reconvert them infinitely)
-				if Gearbox.InvertGearRatios and Gear ~= 0 and abs(Gear) < 1 then
-					Gear = math.Round(1 / Gear, 2)
-				end
-
-				local Gear = ACF.ConvertGearRatio(Gear, ShouldConvertToLegacy)
-
-				Gears[I] = Clamp(Gear, ACF.MinGearRatio, ACF.MaxGearRatio)
-			end
-		end
-
-		do -- Final drive verification
-			local Final = ACF.CheckNumber(Data.FinalDrive)
-
-			if not Final then
-				Final = ACF.CheckNumber(Data.Gear0, 1)
-
-				Data.Gear0 = nil
-			end
-
-			-- Invert pre-scalable gear ratios (and try not to reconvert them infinitely)
-			if Gearbox.InvertGearRatios and Final ~= 0 and abs(Final) < 1 then
-				Final = math.Round(1 / Final, 2)
-			end
-
-			local Final = ACF.ConvertGearRatio(Final, ShouldConvertToLegacy)
-
-			Data.FinalDrive = Clamp(Final, ACF.MinGearRatio, ACF.MaxGearRatio)
-		end
-
-		do -- External verifications
-			if Class.VerifyData then
-				Class.VerifyData(Data, Class)
-			end
-
-			hook.Run("ACF_OnVerifyData", "acf_gearbox", Data, Class)
-		end
+		-- Class-specific verification (automatic ShiftPoints/Reverse, CVT MinRPM/MaxRPM).
+		if Class.VerifyData then Class.VerifyData(ClientData, Class) end
 	end
 
 	local function GetMass(Model, PhysObj, Class, Gearbox, ScaledMass)
@@ -187,10 +114,11 @@ do -- Spawn and Update functions -----------------------
 	local vector_left    = Vector(0, -1, 0)
 	local vector_right   = Vector(0, 1, 0)
 
-	local function UpdateGearbox(Entity, Data, Class, Gearbox)
+	local function UpdateGearbox(Entity, Gearbox)
+		local Class         = Classes.GetBaseClass(Gearbox:GetType()) -- the group (for EntType/ClassData)
 		local CanDualClutch = Gearbox.CanDualClutch
-		local Scale = Data.GearboxScale or 1
-		local MaxGear = Class.CanSetGears and (Gearbox.MaxGear or Data.GearAmount) or Class.Gears.Max
+		local Scale         = Entity:ACF_GetUserVar("GearboxScale") or 1
+		local MaxGear       = Gearbox.CanSetGears and (Gearbox.MaxGear or Entity:ACF_GetUserVar("GearAmount")) or Gearbox.Gears.Max
 		local ScaledMass, _, TorqueRating = ACF.GetGearboxStats(Gearbox.Mass, Scale, Gearbox.MaxTorque, MaxGear)
 
 		Entity.ACF = Entity.ACF or {}
@@ -198,27 +126,42 @@ do -- Spawn and Update functions -----------------------
 		Entity:SetScaledModel(Gearbox.Model)
 		Entity:SetScale(Scale)
 
-		-- Storing all the relevant information on the entity for duping
-		for _, V in ipairs(Entity.DataStore) do
-			Entity[V] = Data[V]
-		end
+		-- Reconstruct the runtime gear/shift tables from the serialized 1-based arrays, carrying the legacy
+		-- [0] sentinel slots. The gearbox class' OnSpawn/OnUpdate may extend these (e.g. automatic appends
+		-- the reverse gear at GearCount).
+		local Gears  = { [0] = 0 }
+		local Shifts = { [0] = -1 }
+
+		for I, V in ipairs(Entity:ACF_GetUserVar("Gears") or {}) do Gears[I] = V end
+		for I, V in ipairs(Entity:ACF_GetUserVar("ShiftPoints") or {}) do Shifts[I] = V end
+
+		Entity.Gears              = Gears
+		Entity.ShiftPoints        = Shifts
+		Entity.FinalDrive         = Entity:ACF_GetUserVar("FinalDrive")
+		Entity.Reverse            = Entity:ACF_GetUserVar("Reverse")
+		Entity.MinRPM             = Entity:ACF_GetUserVar("MinRPM")
+		Entity.MaxRPM             = Entity:ACF_GetUserVar("MaxRPM")
+		Entity.GearboxScale       = Scale
+		Entity.GearAmount         = MaxGear
+		Entity.GearboxRealisticRatio = Entity:ACF_GetUserVar("GearboxRealisticRatio")
 
 		Entity.Name         = Gearbox.Name
-		Entity.ShortName    = Gearbox.ID
+		Entity.ShortName    = ShortName(Gearbox:GetType())
 
-		local SplitID       = string.Split(Gearbox.ID, "-")
+		local SplitID       = string.Split(Entity.ShortName, "-")
 		Entity.Shape        = SplitID[#SplitID]
 
-		Entity.EntType      = Class.Name
+		Entity.EntType      = Class and Class.Name or Gearbox.Name
 		Entity.ClassData    = Class
-		Entity.DefaultSound = Class.Sound
-		Entity.SwitchTime   = Gearbox.Switch
+		Entity.DefaultSound = Gearbox.Sound
+		Entity.SoundPath    = Entity.SoundPath or Gearbox.Sound
+		Entity.SwitchTime   = math.Clamp(Gearbox.Switch * Scale, 0.1, 1)
 		Entity.MaxTorque    = TorqueRating
-		Entity.MinGear      = Class.Gears.Min
+		Entity.MinGear      = Gearbox.Gears.Min
 		Entity.MaxGear      = MaxGear
 		Entity.GearCount    = Entity.MaxGear
 		Entity.ScaleMult    = Scale
-		Entity.DualClutch   = CanDualClutch and Data.DualClutch or Gearbox.DualClutch
+		Entity.DualClutch   = CanDualClutch and Entity:ACF_GetUserVar("DualClutch") or Gearbox.DualClutch
 		Entity.In           = ACF.LocalPlane(Entity:WorldToLocal(Entity:GetAttachment(Entity:LookupAttachment("input")).Pos), Entity.Shape == "T" and -vector_forward or vector_right)
 		Entity.OutL         = ACF.LocalPlane(Entity:WorldToLocal(Entity:GetAttachment(Entity:LookupAttachment("driveshaftL")).Pos), Entity.Shape == "ST" and vector_left or vector_right)
 		Entity.OutR         = ACF.LocalPlane(Entity:WorldToLocal(Entity:GetAttachment(Entity:LookupAttachment("driveshaftR")).Pos), vector_left)
@@ -228,17 +171,14 @@ do -- Spawn and Update functions -----------------------
 			Entity.Name = Entity.Name .. ", Dual Clutch"
 		end
 
-		WireIO.SetupInputs(Entity, Inputs, Data, Class, Gearbox)
-		WireIO.SetupOutputs(Entity, Outputs, Data, Class, Gearbox)
-
-		Entity:SetNWString("WireName", "ACF " .. Entity.Name)
+		Entity:ACF_SetEntityName("ACF " .. Entity.Name)
 
 		ACF.Activate(Entity, true)
 
 		local PhysObj = Entity.ACF.PhysObj
 
 		if IsPhysObjValid(PhysObj) then
-			local Mass = GetMass(Model, PhysObj, Class, Gearbox, ScaledMass)
+			local Mass = GetMass(Gearbox.Model, PhysObj, Class, Gearbox, ScaledMass)
 
 			Contraption.SetMass(Entity, Mass)
 		end
@@ -249,14 +189,48 @@ do -- Spawn and Update functions -----------------------
 		Entity.GearRatio = Entity.Gears[1] * Entity.FinalDrive
 	end
 
+	function ENT:UpdateDriverMod()
+		local Contraption = self:CFW_GetContraption()
+		local Baseplate = Contraption and Contraption.ACF_Baseplate
+		local HasBaseplate = IsEntityValid(Baseplate)
+		local Val = HasBaseplate and Baseplate.DriverCrewMod or ACF.CrewFallbackCoef
+		self.DriverCrewMod = Clamp(Val, ACF.CrewFallbackCoef, 1)
+
+		-- Only the torque sent to wheels and effectors is cut, so gearboxes feeding other gearboxes are left alone
+		local Penalized = self.DriverCrewMod < 1 and (next(self:ACF_GetUserVar("Wheels") or {}) or next(self:ACF_GetUserVar("Effectors") or {}))
+
+		if Penalized then
+			local Penalty = HasBaseplate and Baseplate.DriverPenalty
+
+			self:SetRequirement("gearbox_driver", false, {
+				Percent    = math.Round(self.DriverCrewMod * 100),
+				Reason     = Penalty and Penalty.Reason or "not part of a baseplate's contraption",
+				Baseplate  = HasBaseplate and Baseplate or nil,
+				Drivers    = Penalty and Penalty.Drivers,
+				Misaligned = Penalty and Penalty.Misaligned,
+			})
+		else
+			self:SetRequirement("gearbox_driver", true)
+		end
+
+		return self.DriverCrewMod
+	end
+
 	local function CheckRopes(Entity, Target)
 		local NiceName = Target == "Wheels" and "Prop" or "Gearbox"
-		local Ropes = Entity[Target]
+		local Ropes = Entity:ACF_GetUserVar(Target)
 
 		if not next(Ropes) then return end
 
 		local Contraption = Entity:CFW_GetContraption()
 		local IsAircraft  = Contraption and Contraption:ACF_IsAircraft()
+
+		local function BreakLink(Ent, Link, Reason, Extra)
+			Entity:Unlink(Ent)
+			Mobility.BrokenLinks.Add(Entity, Ent, Reason, Link:GetOrigin(), Ent.In and Ent.In.Pos or Vector())
+			Notify.EntityWarning(Ent, "Gearbox to " .. NiceName .. " connection broken", Reason .. "!" .. (Extra or ""),
+				ACF.Diagnostics.Get("link_broken").Ponder)
+		end
 
 		for Ent, Link in pairs(Ropes) do
 			local OutPos = Entity:LocalToWorld(Link:GetOrigin())
@@ -264,14 +238,14 @@ do -- Spawn and Update functions -----------------------
 
 			-- make sure it is not stretched too far
 			if OutPos:Distance(InPos) > Link.RopeLen * 1.5 then
-				Entity:Unlink(Ent)
-				Notify.EntityWarning(Ent, "Gearbox to " .. NiceName .. " connection broken", "Excessive distance!")
+				BreakLink(Ent, Link, "Excessive distance")
 				continue
 			end
 
-			if ACF.IsDriveshaftAngleExcessive(Ent, Ent.In, Link) then
-				Entity:Unlink(Ent)
-				Notify.EntityWarning(Ent, "Gearbox to " .. NiceName .. " connection broken", "Excessive driveshaft angle!")
+			local Excessive, Angle = ACF.IsDriveshaftAngleExcessive(Ent, Ent.In, Link)
+
+			if Excessive then
+				BreakLink(Ent, Link, "Excessive driveshaft angle (" .. math.Round(Angle) .. " of " .. ACF.MaxDriveshaftAngle .. " deg)")
 				continue
 			end
 
@@ -284,239 +258,223 @@ do -- Spawn and Update functions -----------------------
 				-- vehicles.
 				local Stress = math.max(WheelPhys:GetStress())
 				if Stress > 15 then
-					Entity:Unlink(Ent)
-					Notify.EntityWarning(Ent, "Gearbox to " .. NiceName .. " connection broken", "Excess stress on linked props!\n(aircraft baseplates cannot have wheel-like gearbox connections)")
+					BreakLink(Ent, Link, "Excess stress on linked props", "\n(aircraft baseplates cannot have wheel-like gearbox connections)")
 					continue
 				end
 			end
 		end
 	end
 
-	-- Some information may still be passed from the menu tool
-	-- We don't want to save it on the entity if it's not needed
-	local function CleanupData(Class, Gearbox)
-		if Class ~= "acf_gearbox" then return end
+	-- Torque and brakes skip parented wheels and frozen ones, frozen wheels only count while the vehicle itself moves,
+	-- since whole vehicles are usually frozen while they are built
+	local function CheckWheels(Entity)
+		local Unusable
 
-		if not Gearbox.Automatic then
-			Gearbox.Reverse = nil
+		if next(Entity:ACF_GetUserVar("Wheels")) then
+			local BoxPhys = Entity:GetAncestor():GetPhysicsObject()
+			local Moving  = IsPhysObjValid(BoxPhys) and BoxPhys:IsMotionEnabled()
+
+			for Wheel in pairs(Entity:ACF_GetUserVar("Wheels")) do
+				local Reason
+
+				if IsValid(Wheel:GetParent()) then
+					Reason = "Parented"
+				elseif Moving then
+					local Phys = Wheel:GetPhysicsObject()
+
+					if IsPhysObjValid(Phys) and not Phys:IsMotionEnabled() then Reason = "Frozen" end
+				end
+
+				if Reason then
+					Unusable = Unusable or {}
+					Unusable[#Unusable + 1] = { Wheel = Wheel, Reason = Reason }
+				end
+			end
 		end
 
-		if not Gearbox.CVT then
-			Gearbox.MinRPM = nil
-			Gearbox.MaxRPM = nil
+		Entity:SetRequirement("gearbox_wheels_free", not Unusable, Unusable and { Wheels = Unusable })
+	end
+
+	local function AddBentShaft(Bent, Angle, From, FromPos, To, ToPos)
+		Bent[#Bent + 1] = { Angle = math.Round(Angle), From = From, FromPos = FromPos, To = To, ToPos = ToPos }
+	end
+
+	-- Covers the engines linked into this gearbox too, since engines only check their links while running
+	local function CheckAngles(Entity)
+		local Warn = ACF.MaxDriveshaftAngle * ANGLE_MARGIN
+		local Bent
+
+		for Engine in pairs(Entity.Engines) do
+			if IsEntityValid(Engine) then
+				local _, Angle = ACF.IsDriveshaftAngleExcessive(Entity, Entity.In, Engine, Engine.Out)
+
+				if Angle > Warn then
+					Bent = Bent or {}
+					AddBentShaft(Bent, Angle, Engine, Engine.Out.Pos, Entity, Entity.In.Pos)
+				end
+			end
 		end
 
-		if Gearbox.DualClutch then
-			Gearbox:SetBodygroup(1, 1)
+		for _, Links in ipairs({ Entity:ACF_GetUserVar("GearboxOut"), Entity:ACF_GetUserVar("Wheels") }) do
+			for Ent, Link in pairs(Links) do
+				local _, Angle = ACF.IsDriveshaftAngleExcessive(Ent, Ent.In, Link)
+
+				if Angle > Warn then
+					Bent = Bent or {}
+					AddBentShaft(Bent, Angle, Entity, Link:GetOrigin(), Ent, Ent.In and Ent.In.Pos or Vector())
+				end
+			end
+		end
+
+		Entity:SetRequirement("driveshaft_angle", not Bent, Bent and { Links = Bent, Limit = ACF.MaxDriveshaftAngle })
+	end
+
+	local LOAD_MIN_TICKS = 30 -- Driven ticks needed since the last check before the load can be judged
+	local LOAD_CAPPED    = 0.5 -- Share of those ticks spent at the torque rating that counts as overloaded
+
+	-- Only judged after enough driving, so the hint stays up while the vehicle sits still and the owner reads it
+	local function CheckLoad(Entity)
+		local Ticks, Capped = Entity.LoadTicks or 0, Entity.CappedTicks or 0
+
+		Entity.LoadTicks, Entity.CappedTicks = 0, 0
+
+		if Ticks < LOAD_MIN_TICKS then return end
+
+		local Share = Capped / Ticks
+
+		ACF.Hints.Set(Entity, "gearbox_overloaded", Share >= LOAD_CAPPED, {
+			Percent = math.floor(Share * 10) * 10,
+			Rating  = math.Round(Entity.MaxTorque * ACF.TorqueMult),
+		})
+	end
+
+	function ENT:ACF_SetupWireIO(Inputs, Outputs)
+		local Gearbox = self:GetGearbox()
+
+		if Gearbox then
+			if Gearbox.SetupInputs  then Gearbox.SetupInputs(self, Inputs) end
+			if Gearbox.SetupOutputs then Gearbox.SetupOutputs(self, Outputs) end
+		end
+
+		if self.DualClutch then
+			Inputs[#Inputs + 1] = "Left Clutch (Sets the percentage of power, from 0 to 1, that will not be passed to the left side output.)"
+			Inputs[#Inputs + 1] = "Right Clutch (Sets the percentage of power, from 0 to 1, that will not be passed to the right side output.)"
+			Inputs[#Inputs + 1] = "Left Brake (Sets the amount of power given to the left side brakes.)"
+			Inputs[#Inputs + 1] = "Right Brake (Sets the amount of power given to the right side brakes.)"
+		else
+			Inputs[#Inputs + 1] = "Clutch (Sets the percentage of power, from 0 to 1, that will not be passed to the output.)"
+			Inputs[#Inputs + 1] = "Brake (Sets the amount of power given to the brakes.)"
 		end
 	end
 
-	hook.Add("ACF_OnSpawnEntity", "ACF Cleanup Gearbox Data", CleanupData)
-	hook.Add("ACF_OnUpdateEntity", "ACF Cleanup Gearbox Data", CleanupData)
-	hook.Add("ACF_OnSetupInputs", "ACF Cleanup Gearbox Data", function(Entity, List)
-		if Entity:GetClass() ~= "acf_gearbox" then return end
+	-- Type-specific runtime cleanup (was the "Cleanup Gearbox Data" ACF_On*Entity hooks). Runs after the
+	-- gearbox class' OnSpawn/OnUpdate has set the Automatic/CVT flags.
+	local function CleanupData(Entity)
+		if not Entity.Automatic then Entity.Reverse = nil end
+		if not Entity.CVT then Entity.MinRPM = nil; Entity.MaxRPM = nil end
 
-		local Count = #List
-
-		if Entity.DualClutch then
-			List[Count + 1] = "Left Clutch (Sets the percentage of power, from 0 to 1, that will not be passed to the left side output.)"
-			List[Count + 2] = "Right Clutch (Sets the percentage of power, from 0 to 1, that will not be passed to the right side output.)"
-			List[Count + 3] = "Left Brake (Sets the amount of power given to the left side brakes.)"
-			List[Count + 4] = "Right Brake (Sets the amount of power given to the right side brakes.)"
-		else
-			List[Count + 1] = "Clutch (Sets the percentage of power, from 0 to 1, that will not be passed to the output.)"
-			List[Count + 2] = "Brake (Sets the amount of power given to the brakes.)"
-		end
-	end)
-	hook.Add("ACF_OnEntityLast", "ACF Cleanup Gearbox Data", function(Class, Gearbox)
-		if Class ~= "acf_gearbox" then return end
-
-		Gearbox:SetBodygroup(1, 0)
-	end)
+		Entity:SetBodygroup(1, Entity.DualClutch and 1 or 0)
+	end
 
 	-------------------------------------------------------------------------------
 
-	function ACF.MakeGearbox(Player, Pos, Angle, Data)
-		VerifyData(Data)
+	-- Spawn-only init (runs before Entity:Spawn(), so the model is ready for physics).
+	function ENT:ACF_PreSpawn(_, _, _, ClientData)
+		self.ACF            = {}
+		self.Engines        = {}
+		self.GearboxIn      = {}
+		self.TotalReqTq     = 0
+		self.TorqueOutput   = 0
+		self.LoadTicks      = 0
+		self.CappedTicks    = 0
+		self.LBrake         = 0
+		self.RBrake         = 0
+		self.ChangeFinished = 0
+		self.InGear         = false
+		self.Braking        = false
+		self.LastBrake      = 0
+		self.LastActive     = 0
+		self.LClutch        = 1
+		self.RClutch        = 1
 
-		local Class   = Classes.GetGroup(Gearboxes, Data.Gearbox)
-		local Gearbox = Gearboxes.GetItem(Class.ID, Data.Gearbox)
-		local Limit   = Class.LimitConVar.Name
+		-- ClientData isn't verified yet here; resolve defensively for the pre-spawn model. On dupes the
+		-- Gearbox field arrives nested ({Type,Data}) and falls through to the default - PostUpdate fixes it.
+		local ID = ClientData.Gearbox
+		if istable(ID) then ID = ID.Type end
 
-		if not Player:CheckLimit(Limit) then return end
+		local Gearbox = Classes.GetSubtypeByName("ACF.Gearboxes.BaseGearbox", ID)
+			or Classes.GetTypeByName("ACF.Gearboxes.2Gear-T")
 
-		local CanSpawn = hook.Run("ACF_PreSpawnEntity", "acf_gearbox", Player, Data, Class, Gearbox)
+		self:SetScaledModel(Gearbox.Model)
 
-		if CanSpawn == false then return false end
+		duplicator.ClearEntityModifier(self, "mass")
+		self.DriverCrewMod = ACF.CrewFallbackCoef
 
-		local Entity = ents.Create("acf_gearbox")
+		-- Drivers let gearboxes apply full torque to wheels; poll the baseplate's driver crew.
+		ACF.AugmentedTimer(function(cfg) self:UpdateDriverMod(cfg) end, function() return IsEntityValid(self) end, nil, {MinTime = 0.1, MaxTime = 0.25})
+	end
 
-		if not IsEntityValid(Entity) then return end
+	function ENT.ACF_CheckSpawnLimit(Player)
+		return Player:CheckLimit("_acf_gearbox")
+	end
 
-		Entity:SetAngles(Angle)
-		Entity:SetPos(Pos)
-		Entity:Spawn()
+	-- Runs before each reconfigure (and is fired by the framework before deserialize, while the OLD
+	-- gearbox config is still live), letting the previous gearbox class tear down its runtime state.
+	function ENT:ACF_OnEntityLast()
+		local Gearbox = self:GetGearbox()
+		if Gearbox and Gearbox.OnLast then Gearbox.OnLast(self) end
+	end
 
-		Player:AddCleanup("acf_gearbox", Entity)
-		Player:AddCount(Limit, Entity)
+	function ENT:ACF_PostUpdateEntityData()
+		local Gearbox = self:GetGearbox()
 
-		Entity.SoundPath      = Class.Sound
-		Entity.Engines        = {}
-		Entity.Wheels         = {} -- a "Link" has these components: Ent, Side, Axis, Rope, RopeLen, Output, ReqTq, Vel
-		Entity.Effectors	  = {}
-		Entity.GearboxIn      = {}
-		Entity.GearboxOut     = {}
-		Entity.TotalReqTq     = 0
-		Entity.TorqueOutput   = 0
-		Entity.LBrake         = 0
-		Entity.RBrake         = 0
-		Entity.ChangeFinished = 0
-		Entity.InGear         = false
-		Entity.Braking        = false
-		Entity.LastBrake      = 0
-		Entity.LastActive     = 0
-		Entity.LClutch        = 1
-		Entity.RClutch        = 1
-		Entity.DataStore      = Entities.GetArguments("acf_gearbox")
+		UpdateGearbox(self, Gearbox)
 
-		duplicator.ClearEntityModifier(Entity, "mass")
+		-- Gearbox class init (automatic/CVT set up shift/drive state). OnSpawn == OnUpdate for these.
+		local Init = Gearbox.OnUpdate or Gearbox.OnSpawn
+		if Init then Init(self) end
 
-		UpdateGearbox(Entity, Data, Class, Gearbox)
+		CleanupData(self)
 
-		if Class.OnSpawn then
-			Class.OnSpawn(Entity, Data, Class, Gearbox)
+		-- A reconfigure can invalidate existing links (no-op on a fresh spawn).
+		if next(self.Engines) then
+			for Engine in pairs(self.Engines) do self:Unlink(Engine) self:Link(Engine) end
 		end
 
-		hook.Run("ACF_OnSpawnEntity", "acf_gearbox", Entity, Data, Class, Gearbox)
+		if next(self:ACF_GetUserVar("Wheels")) then
+			for Wheel in pairs(self:ACF_GetUserVar("Wheels")) do self:Unlink(Wheel) self:Link(Wheel) end
+		end
 
-		timer.Create("ACF Gearbox Clock " .. Entity:EntIndex(), 3, 0, function()
-			if IsEntityValid(Entity) then
-				CheckRopes(Entity, "GearboxOut")
-				CheckRopes(Entity, "Wheels")
+		if next(self.GearboxIn) then
+			for Box in pairs(self.GearboxIn) do Box:Unlink(self) Box:Link(self) end
+		end
+
+		if next(self:ACF_GetUserVar("GearboxOut")) then
+			for Box in pairs(self:ACF_GetUserVar("GearboxOut")) do self:Unlink(Box) self:Link(Box) end
+		end
+
+		self:UpdateLinkHints()
+	end
+
+	function ENT:ACF_PostSpawn()
+		timer.Create("ACF Gearbox Clock " .. self:EntIndex(), 3, 0, function()
+			if IsEntityValid(self) then
+				CheckRopes(self, "GearboxOut")
+				CheckRopes(self, "Wheels")
+				CheckWheels(self)
+				CheckAngles(self)
+				CheckLoad(self)
+				self:UpdateLinkHints()
 			else
-				timer.Remove("ACF Gearbox Clock " .. Entity:EntIndex())
+				timer.Remove("ACF Gearbox Clock " .. self:EntIndex())
 			end
 		end)
-
-		return Entity
 	end
-
-	Entities.Register("acf_gearbox", ACF.MakeGearbox, "Gearbox", "Gears", "FinalDrive", "ShiftPoints", "Reverse", "MinRPM", "MaxRPM", "GearAmount", "GearboxScale", "GearboxLegacyRatio", "DualClutch")
 
 	ACF.RegisterLinkSource("acf_gearbox", "GearboxIn")
-	ACF.RegisterLinkSource("acf_gearbox", "GearboxOut")
+	ACF.RegisterLinkSource("acf_gearbox", "GearboxOut", nil, true)
 	ACF.RegisterLinkSource("acf_gearbox", "Engines")
-	ACF.RegisterLinkSource("acf_gearbox", "Wheels")
-
-	------------------- Updating ---------------------
-
-	function ENT:Update(Data)
-		VerifyData(Data)
-
-		local Class    = Classes.GetGroup(Gearboxes, Data.Gearbox)
-		local Gearbox  = Class.Lookup[Data.Gearbox]
-		local OldClass = self.ClassData
-		local Feedback = ""
-
-		local CanUpdate, Reason = hook.Run("ACF_PreUpdateEntity", "acf_gearbox", self, Data, Class, Gearbox)
-		if CanUpdate == false then return CanUpdate, Reason end
-
-		if OldClass.OnLast then
-			OldClass.OnLast(self, OldClass)
-		end
-
-		hook.Run("ACF_OnEntityLast", "acf_gearbox", self, OldClass)
-
-		ACF.SaveEntity(self)
-
-		UpdateGearbox(self, Data, Class, Gearbox)
-
-		ACF.RestoreEntity(self)
-
-		if Class.OnUpdate then
-			Class.OnUpdate(self, Data, Class, Gearbox)
-		end
-
-		hook.Run("ACF_OnUpdateEntity", "acf_gearbox", self, Data, Class, Gearbox)
-
-		if next(self.Engines) then
-			local Count, Total = 0, 0
-
-			for Engine in pairs(self.Engines) do
-				self:Unlink(Engine)
-
-				local Result = self:Link(Engine)
-
-				if not Result then Count = Count + 1 end
-
-				Total = Total + 1
-			end
-
-			if Count == Total then
-				Feedback = Feedback .. "\nUnlinked all engines due to excessive driveshaft angle."
-			elseif Count > 0 then
-				local Text = Feedback .. "\nUnlinked %s out of %s engines due to excessive driveshaft angle."
-
-				Feedback = Text:format(Count, Total)
-			end
-		end
-
-		if next(self.Wheels) then
-			local Count, Total = 0, 0
-
-			for Wheel in pairs(self.Wheels) do
-				self:Unlink(Wheel)
-
-				local Result = self:Link(Wheel)
-
-				if not Result then Count = Count + 1 end
-
-				Total = Total + 1
-			end
-
-			if Count == Total then
-				Feedback = Feedback .. "\nUnlinked all wheels due to excessive driveshaft angle."
-			elseif Count > 0 then
-				local Text = Feedback .. "\nUnlinked %s out of %s wheels due to excessive driveshaft angle."
-
-				Feedback = Text:format(Count, Total)
-			end
-		end
-
-		if next(self.GearboxIn) or next(self.GearboxOut) then
-			local Count, Total = 0, 0
-
-			for Entity in pairs(self.GearboxIn) do
-				Entity:Unlink(self)
-
-				local Result = Entity:Link(self)
-
-				if not Result then Count = Count + 1 end
-
-				Total = Total + 1
-			end
-
-			for Entity in pairs(self.GearboxOut) do
-				self:Unlink(Entity)
-
-				local Result = self:Link(Entity)
-
-				if not Result then Count = Count + 1 end
-
-				Total = Total + 1
-			end
-
-			if Count == Total then
-				Feedback = Feedback .. "\nUnlinked all gearboxes due to excessive driveshaft angle."
-			elseif Count > 0 then
-				local Text = Feedback .. "\nUnlinked %s out of %s gearboxes due to excessive driveshaft angle."
-
-				Feedback = Text:format(Count, Total)
-			end
-		end
-
-		return true, "Gearbox updated successfully!" .. Feedback
-	end
+	ACF.RegisterLinkSource("acf_gearbox", "Wheels", nil, true)
 end ----------------------------------------------------
 
 do -- Inputs -------------------------------------------
@@ -601,8 +559,8 @@ do -- Inputs -------------------------------------------
 	ACF.AddInputAction("acf_gearbox", "CVT Ratio", function(Entity, Value)
 		if not Entity.CVT then return end
 
-		if Entity.GearboxLegacyRatio and Value ~= 0 then Value = 1 / Value end
-		Entity.CVTRatio = Value ~= 0 and Clamp(Value, ACF.MinCVTRatio, ACF.MaxCVTRatio) or Value
+		if Entity.GearboxRealisticRatio and Value ~= 0 then Value = 1 / Value end
+		Entity.CVTRatio = Value ~= 0 and Clamp(Value, ACF.MinCVTRatioLegacy, ACF.MaxCVTRatioLegacy) or Value
 	end)
 
 	ACF.AddInputAction("acf_gearbox", "Steer Rate", function(Entity, Value)
@@ -640,7 +598,7 @@ do -- Linking ------------------------------------------
 			Checked[Entity] = true
 			Queued[Entity]  = nil
 
-			for Gearbox in pairs(Entity.GearboxOut) do
+			for Gearbox in pairs(Entity:ACF_GetUserVar("GearboxOut")) do
 				if not Checked[Gearbox] then
 					Queued[Gearbox] = true
 				end
@@ -668,13 +626,16 @@ do -- Linking ------------------------------------------
 
 		local OutPosWorld = Entity:LocalToWorld(OutPos)
 		local Excessive, Angle = ACF.IsDriveshaftAngleExcessive(Target, Target.In, Entity, Plane)
-		if Excessive then return nil, Angle end
+		if Excessive then
+			Mobility.LinkFailure.Angle(Entity, Plane, Target, Target.In, Angle)
+
+			return nil, Angle
+		end
 
 		local Link	= MobilityObj.Link(Entity, Target)
 
 		Link:SetOrigin(OutPos)
 		Link:SetTargetPos(InPos)
-		Link:SetAxis(Target.In and Plane.Dir or Target:GetPhysicsObject():WorldToLocalVector(Entity:GetRight()))
 		Link.OutDirection = Plane.Dir
 		Link.Side = Side
 		Link.RopeLen = (OutPosWorld - InPosWorld):Length()
@@ -683,8 +644,12 @@ do -- Linking ------------------------------------------
 	end
 
 	local function LinkWheel(Gearbox, Wheel)
-		if Gearbox.Wheels[Wheel] then return false, "This wheel is already linked to this gearbox!" end
-		if Gearbox:GetPos():DistToSqr(Wheel:GetPos()) > MaxDistance then return false, "This wheel is too far away from this gearbox!" end
+		if Gearbox:ACF_GetUserVar("Wheels")[Wheel] then return false, "This wheel is already linked to this gearbox!" end
+		if Gearbox:GetPos():DistToSqr(Wheel:GetPos()) > MaxDistance then
+			Mobility.LinkFailure.Distance(Gearbox, Wheel)
+
+			return false, "This wheel is too far away from this gearbox!"
+		end
 
 		local Link, DriveshaftAngle = GenerateLinkTable(Gearbox, Wheel)
 
@@ -694,7 +659,7 @@ do -- Linking ------------------------------------------
 		Link.AntiSpazz = 0
 		Link.IsBraking = false
 
-		Gearbox.Wheels[Wheel] = Link
+		Gearbox:ACF_GetUserVar("Wheels")[Wheel] = Link
 		if not Wheel.ACF_Gearboxes then Wheel.ACF_Gearboxes = {} end
 		Wheel.ACF_Gearboxes[Gearbox] = Link
 
@@ -704,24 +669,37 @@ do -- Linking ------------------------------------------
 			end
 		end)
 
+		Mobility.BrokenLinks.Clear(Gearbox, Wheel)
+
+		ACF.UpdateWheelAxes(Wheel)
+
+		Gearbox:UpdateLinkHints()
 		Gearbox:InvalidateClientInfo()
 
 		return true, "Wheel linked successfully!"
 	end
 
 	local function LinkGearbox(Gearbox, Target)
-		if Gearbox.GearboxOut[Target] then return false, "These gearboxes are already linked to each other!" end
+		if Gearbox:ACF_GetUserVar("GearboxOut")[Target] then return false, "These gearboxes are already linked to each other!" end
 		if Target.GearboxIn[Gearbox] then return false, "These gearboxes are already linked to each other!" end
-		if Gearbox:GetPos():DistToSqr(Target:GetPos()) > MaxDistance then return false, "These gearboxes are too far away from each other!" end
+		if Gearbox:GetPos():DistToSqr(Target:GetPos()) > MaxDistance then
+			Mobility.LinkFailure.Distance(Gearbox, Target)
+
+			return false, "These gearboxes are too far away from each other!"
+		end
 		if CheckLoopedGearbox(Gearbox, Target) then return false, "You cannot link gearboxes in a loop!" end
 
 		local Link, DriveshaftAngle = GenerateLinkTable(Gearbox, Target)
 
 		if not Link then return false, "Cannot link due to excessive driveshaft angle! (" .. math.Round(DriveshaftAngle) .. " deg)" end
 
-		Gearbox.GearboxOut[Target] = Link
+		Gearbox:ACF_GetUserVar("GearboxOut")[Target] = Link
 		Target.GearboxIn[Gearbox]  = true
 
+		Mobility.BrokenLinks.Clear(Gearbox, Target)
+
+		Gearbox:UpdateLinkHints()
+		Target:UpdateLinkHints()
 		Gearbox:InvalidateClientInfo()
 
 		return true, "Gearbox linked successfully!"
@@ -734,17 +712,23 @@ end ----------------------------------------------------
 
 do -- Unlinking ----------------------------------------
 	local function UnlinkWheel(Gearbox, Wheel)
-		if Gearbox.Wheels[Wheel] then
-			local Link = Gearbox.Wheels[Wheel]
+		if Gearbox:ACF_GetUserVar("Wheels")[Wheel] then
+			local Link = Gearbox:ACF_GetUserVar("Wheels")[Wheel]
 
 			if IsValid(Link.Rope) then
 				Link.Rope:Remove()
 			end
 
-			Gearbox.Wheels[Wheel] = nil
+			Gearbox:ACF_GetUserVar("Wheels")[Wheel] = nil
+
+			-- The axis is derived from this table
+			if Wheel.ACF_Gearboxes then Wheel.ACF_Gearboxes[Gearbox] = nil end
 
 			Wheel:RemoveCallOnRemove("ACF_GearboxUnlink" .. Gearbox:EntIndex())
 
+			ACF.UpdateWheelAxes(Wheel)
+
+			Gearbox:UpdateLinkHints()
 			Gearbox:InvalidateClientInfo()
 
 			return true, "Wheel unlinked successfully!"
@@ -758,21 +742,23 @@ do -- Unlinking ----------------------------------------
 	end
 
 	local function UnlinkGearbox(Gearbox, Target)
-		local GearboxToTarget = Gearbox.GearboxOut[Target] or Target.GearboxIn[Gearbox]
-		local TargetToGearbox = Target.GearboxOut[Gearbox] or Gearbox.GearboxIn[Target]
+		local GearboxToTarget = Gearbox:ACF_GetUserVar("GearboxOut")[Target] or Target.GearboxIn[Gearbox]
+		local TargetToGearbox = Target:ACF_GetUserVar("GearboxOut")[Gearbox] or Gearbox.GearboxIn[Target]
 
 		if GearboxToTarget or TargetToGearbox then
-			local Link = Gearbox.GearboxOut[Target] or Target.GearboxOut[Gearbox]
+			local Link = Gearbox:ACF_GetUserVar("GearboxOut")[Target] or Target:ACF_GetUserVar("GearboxOut")[Gearbox]
 
 			if IsValid(Link.Rope) then
 				Link.Rope:Remove()
 			end
 
 			Gearbox.GearboxIn[Target]  = nil
-			Gearbox.GearboxOut[Target] = nil
+			Gearbox:ACF_GetUserVar("GearboxOut")[Target] = nil
 			Target.GearboxIn[Gearbox]  = nil
-			Target.GearboxOut[Gearbox] = nil
+			Target:ACF_GetUserVar("GearboxOut")[Gearbox] = nil
 
+			Gearbox:UpdateLinkHints()
+			Target:UpdateLinkHints()
 			Gearbox:InvalidateClientInfo()
 
 			return true, "Gearbox unlinked successfully!"
@@ -788,22 +774,11 @@ end ----------------------------------------------------
 
 do -- Overlay Text -------------------------------------
 	function ENT:ACF_UpdateOverlayState(State)
-		local Final     = ACF.ConvertGearRatio(self.FinalDrive, self.GearboxLegacyRatio)
+		local Final     = ACF.ConvertGearRatio(self.FinalDrive, self.GearboxRealisticRatio)
 		local Torque    = math.Round(self.MaxTorque * ACF.TorqueMult * ACF.NmToFtLb)
 		local Output    = math.Round(self.TorqueOutput * ACF.TorqueMult * ACF.NmToFtLb)
 
-		if not GearsText or GearsText == "" then
-			local Gears = self.Gears
-
-			GearsText = ""
-
-			for I = 1, self.MaxGear do
-				local Ratio = ACF.ConvertGearRatio(Gears[I], self.GearboxLegacyRatio)
-				GearsText = GearsText .. "Gear " .. I .. ": " .. Ratio .. "\n"
-			end
-		end
-
-		local RatioFormat = self.GearboxLegacyRatio and "Driven/Driver (Legacy)" or "Driver/Driven (Realistic)"
+		local RatioFormat = self.GearboxRealisticRatio and "Driver/Driven (Realistic)" or "Driven/Driver (Legacy)"
 		State:AddNumber("Scale", self.ScaleMult)
 		State:AddNumber("Current Gear", self.Gear)
 		State:AddDivider()
@@ -813,8 +788,8 @@ do -- Overlay Text -------------------------------------
 			local Gears = self.Gears
 
 			for I = 1, self.MaxGear do
-				local Ratio = ACF.ConvertGearRatio(Gears[I], self.GearboxLegacyRatio)
-				State:AddGearRatio("Gear " .. I, Ratio, "", self.GearboxLegacyRatio)
+				local Ratio = ACF.ConvertGearRatio(Gears[I], self.GearboxRealisticRatio)
+				State:AddGearRatio("Gear " .. I, Ratio, "", not self.GearboxRealisticRatio)
 			end
 		end
 		State:AddDivider()
@@ -860,7 +835,7 @@ do -- Gear Shifting ------------------------------------
 
 		WireLib.TriggerOutput(self, "Current Gear", Value)
 
-		local Ratio = ACF.ConvertGearRatio(self.GearRatio, self.GearboxLegacyRatio)
+		local Ratio = ACF.ConvertGearRatio(self.GearRatio, self.GearboxRealisticRatio)
 		WireLib.TriggerOutput(self, "Ratio", Ratio)
 	end
 end ----------------------------------------------------
@@ -870,7 +845,7 @@ do -- Movement -----------------------------------------
 
 	function ENT:Calc(InputRPM, InputInertia)
 		local SelfTbl = self:GetTable()
-		if SelfTbl.Disabled then return 0 end
+		if not ACF.IsOperational(self, SelfTbl) then return 0 end
 		if SelfTbl.LastActive == Clock.CurTime then return SelfTbl.TorqueOutput end
 
 		if SelfTbl.ChangeFinished < Clock.CurTime then
@@ -888,7 +863,7 @@ do -- Movement -----------------------------------------
 				Gears[1] = SelfTbl.CVTRatio
 			else
 				local MinRPM  = SelfTbl.MinRPM
-				Gears[1] = 1 / Clamp((InputRPM - MinRPM) / (SelfTbl.MaxRPM - MinRPM), 0.05, 1)
+				Gears[1] = Clamp((InputRPM - MinRPM) / (SelfTbl.MaxRPM - MinRPM), 0.05, 1)
 			end
 
 			local GearRatio = Gears[1] * SelfTbl.FinalDrive
@@ -896,7 +871,7 @@ do -- Movement -----------------------------------------
 
 			if SelfTbl.LastRatio ~= GearRatio then
 				SelfTbl.LastRatio = GearRatio
-				local Ratio = ACF.ConvertGearRatio(GearRatio, SelfTbl.GearboxLegacyRatio)
+				local Ratio = ACF.ConvertGearRatio(GearRatio, SelfTbl.GearboxRealisticRatio)
 				WireLib.TriggerOutput(self, "Ratio", Ratio)
 			end
 		end
@@ -919,7 +894,7 @@ do -- Movement -----------------------------------------
 
 		if GearRatio == 0 then return 0 end
 
-		for Ent, Link in pairs(SelfTbl.GearboxOut) do
+		for Ent, Link in pairs(SelfTbl.ACF_LiveData.GearboxOut) do
 			local Clutch = Link.Side == 0 and LClutch or RClutch
 
 			Link.ReqTq = 0
@@ -928,10 +903,10 @@ do -- Movement -----------------------------------------
 				local Inertia = 0
 
 				if GearRatio ~= 0 then
-					Inertia = InputInertia * GearRatio
+					Inertia = InputInertia / GearRatio
 				end
 
-				Link.ReqTq = abs(Ent:Calc(InputRPM / GearRatio, Inertia) / GearRatio) * Clutch
+				Link.ReqTq = abs(Ent:Calc(InputRPM * GearRatio, Inertia) * GearRatio) * Clutch
 				TotalReqTq = TotalReqTq + abs(Link.ReqTq)
 			end
 		end
@@ -939,7 +914,7 @@ do -- Movement -----------------------------------------
 		local DoubleDiff = SelfTbl.DoubleDiff
 		local SteerRate  = SelfTbl.SteerRate
 
-		for Wheel, Link in pairs(SelfTbl.Wheels) do
+		for Wheel, Link in pairs(SelfTbl.ACF_LiveData.Wheels) do
 			Link.ReqTq = 0
 
 			if GearRatio ~= 0 then
@@ -969,7 +944,7 @@ do -- Movement -----------------------------------------
 			end
 		end
 
-		for Effector, Link in pairs(SelfTbl.Effectors) do
+		for Effector, Link in pairs(SelfTbl.ACF_LiveData.Effectors) do
 			local Clutch = Link.Side == 0 and LClutch or RClutch
 
 			Link.ReqTq = 0
@@ -978,16 +953,20 @@ do -- Movement -----------------------------------------
 				local Inertia = 0
 
 				if GearRatio ~= 0 then
-					Inertia = InputInertia * GearRatio
+					Inertia = InputInertia / GearRatio
 				end
 
-				Link.ReqTq = abs(Effector:Calc(InputRPM / GearRatio, Inertia) / GearRatio) * Clutch
+				Link.ReqTq = abs(Effector:Calc(InputRPM * GearRatio, Inertia) * GearRatio) * Clutch
 				TotalReqTq = TotalReqTq + abs(Link.ReqTq)
 			end
 		end
 
 		SelfTbl.TotalReqTq = TotalReqTq
 		TorqueOutput = min(TotalReqTq, SelfTbl.MaxTorque)
+
+		-- Sampled by the clock to tell when the torque rating keeps holding the vehicle back
+		SelfTbl.LoadTicks = (SelfTbl.LoadTicks or 0) + 1
+		if TotalReqTq > SelfTbl.MaxTorque then SelfTbl.CappedTicks = (SelfTbl.CappedTicks or 0) + 1 end
 		SelfTbl.TorqueOutput = TorqueOutput
 
 		self:UpdateOverlay()
@@ -997,7 +976,7 @@ do -- Movement -----------------------------------------
 
 	function ENT:Act(Torque, DeltaTime, MassRatio, FlyRPM)
 		local SelfTbl = ENTITY.GetTable(self)
-		if SelfTbl.Disabled then return end
+		if not ACF.IsOperational(self, SelfTbl) then return end
 
 		if Torque == 0 then
 			SelfTbl.LastActive = Clock.CurTime
@@ -1012,20 +991,22 @@ do -- Movement -----------------------------------------
 		local GearRatio = SelfTbl.GearRatio
 
 		if Torque ~= 0 and GearRatio ~= 0 then
-			AvailTq = min(abs(Torque) / SelfTbl.TotalReqTq, 1) * GearRatio * -(-Torque / abs(Torque)) * Loss * Slop
+			AvailTq = min(abs(Torque) / SelfTbl.TotalReqTq, 1) / GearRatio * -(-Torque / abs(Torque)) * Loss * Slop
 		end
 
-		for Ent, Link in pairs(SelfTbl.GearboxOut) do
+		for Ent, Link in pairs(SelfTbl.ACF_LiveData.GearboxOut) do
 			Link:TransferGearbox(Ent, Link.ReqTq * AvailTq, DeltaTime, MassRatio, FlyRPM)
 			--Ent:Act(Link.ReqTq * AvailTq, DeltaTime, MassRatio)
 		end
 
 		local Braking = SelfTbl.Braking
+		local DriverCrewMod = SelfTbl.DriverCrewMod or 1
 
-		for Ent, Link in pairs(SelfTbl.Wheels) do
+		for Ent, Link in pairs(SelfTbl.ACF_LiveData.Wheels) do
 			-- If the gearbox is braking, always
 			if not Braking or not Link.IsBraking then
-				local WheelTorque = Link.ReqTq * AvailTq
+				-- Applied here, not to AvailTq, so gearbox-to-gearbox transfer stays unaffected
+				local WheelTorque = Link.ReqTq * AvailTq * DriverCrewMod
 				ReactTq = ReactTq + WheelTorque
 
 				Link:TransferWheel(Ent, WheelTorque, DeltaTime)
@@ -1043,8 +1024,8 @@ do -- Movement -----------------------------------------
 			end
 		end
 
-		for Effector, Link in pairs(SelfTbl.Effectors) do
-			Link:TransferEffector(Effector, Link.ReqTq * AvailTq, DeltaTime, MassRatio, FlyRPM)
+		for Effector, Link in pairs(SelfTbl.ACF_LiveData.Effectors) do
+			Link:TransferEffector(Effector, Link.ReqTq * AvailTq * DriverCrewMod, DeltaTime, MassRatio, FlyRPM)
 		end
 
 		SelfTbl.LastActive = Clock.CurTime
@@ -1084,7 +1065,7 @@ do -- Braking ------------------------------------------
 
 		if SelfTbl.Disabled then return end -- Illegal brakes man
 		if not SelfTbl.Braking then return end -- Kills the whole thing if its not supposed to be running
-		if not next(SelfTbl.Wheels) then return end -- No brakes for the non-wheel users
+		if not next(SelfTbl.ACF_LiveData.Wheels) then return end -- No brakes for the non-wheel users
 		if SelfTbl.LastBrake == Clock.CurTime then return end -- Don't run this twice in a tick
 
 		local BoxPhys = ENTITY.GetPhysicsObject(ENTITY.GetAncestor(self))
@@ -1093,7 +1074,7 @@ do -- Braking ------------------------------------------
 		local SelfWorld = PHYSOBJ.LocalToWorldVector(BoxPhys, PHYSOBJ.GetAngleVelocity(BoxPhys))
 		local DeltaTime = Clock.DeltaTime
 
-		for Wheel, Link in pairs(SelfTbl.Wheels) do
+		for Wheel, Link in pairs(SelfTbl.ACF_LiveData.Wheels) do
 			local Brake = Link.Side == 0 and SelfTbl.LBrake or SelfTbl.RBrake
 
 			if Brake > 0 then -- regular ol braking
@@ -1116,98 +1097,20 @@ do -- Braking ------------------------------------------
 	ENT.ApplyBrakes = ENT_ApplyBrakes
 end ----------------------------------------------------
 
-do -- Duplicator Support -------------------------------
-	function ENT:PreEntityCopy()
-		if next(self.Wheels) then
-			local Wheels = {}
-
-			for Ent in pairs(self.Wheels) do
-				Wheels[#Wheels + 1] = Ent:EntIndex()
-			end
-
-			duplicator.StoreEntityModifier(self, "ACFWheels", Wheels)
-		end
-
-		if next(self.GearboxOut) then
-			local Entities = {}
-
-			for Ent in pairs(self.GearboxOut) do
-				Entities[#Entities + 1] = Ent:EntIndex()
-			end
-
-			duplicator.StoreEntityModifier(self, "ACFGearboxes", Entities)
-		end
-
-		if next(self.Effectors) then
-			local Entities = {}
-
-			for Ent in pairs(self.Effectors) do
-				Entities[#Entities + 1] = Ent:EntIndex()
-			end
-
-			duplicator.StoreEntityModifier(self, "ACFEffectors", Entities)
-		end
-
-		--Wire dupe info
-		self.BaseClass.PreEntityCopy(self)
-	end
-
-	function ENT:PostEntityPaste(Player, Ent, CreatedEntities)
-		local EntMods = Ent.EntityMods
-
-		-- Backwards compatibility
-		if EntMods.WheelLink then
-			local Entities = EntMods.WheelLink.entities
-
-			for _, EntID in ipairs(Entities) do
-				self:Link(CreatedEntities[EntID])
-			end
-
-			EntMods.WheelLink = nil
-		end
-
-		if EntMods.ACFWheels then
-			for _, EntID in ipairs(EntMods.ACFWheels) do
-				self:Link(CreatedEntities[EntID])
-			end
-
-			EntMods.ACFWheels = nil
-		end
-
-		if EntMods.ACFGearboxes then
-			for _, EntID in ipairs(EntMods.ACFGearboxes) do
-				self:Link(CreatedEntities[EntID])
-			end
-
-			EntMods.ACFGearboxes = nil
-		end
-
-		if EntMods.ACFEffectors then
-			for _, EntID in ipairs(EntMods.ACFEffectors) do
-				self:Link(CreatedEntities[EntID])
-			end
-
-			EntMods.ACFEffectors = nil
-		end
-
-		self.BaseClass.PostEntityPaste(self, Player, Ent, CreatedEntities)
-	end
-end ----------------------------------------------------
-
 do	-- NET SURFER 2.0
 	util.AddNetworkString("ACF_RequestGearboxInfo")
 	util.AddNetworkString("ACF_InvalidateGearboxInfo")
 
 	function ENT:InvalidateClientInfo()
 		net.Start("ACF_InvalidateGearboxInfo")
-			net.WriteEntity(self)
+			ACF.WriteEntity(self)
 		net.Broadcast()
 	end
 
 	net.Receive("ACF_RequestGearboxInfo", function(_, Ply)
-		local Entity = net.ReadEntity()
+		local Entity = ACF.ReadEntity()
 
-		if IsEntityValid(Entity) then
+		if IsEntityValid(Entity) and Entity:GetClass() == "acf_gearbox" then
 			local Inputs = {}
 			local OutputL = {}
 			local OutputR = {}
@@ -1217,7 +1120,7 @@ do	-- NET SURFER 2.0
 
 			local SingleTargets, CoupleTargets =
 				{ Entity.GearboxIn, Entity.Engines },
-				{ Entity.GearboxOut, Entity.Wheels, Entity.Effectors }
+				{ Entity:ACF_GetUserVar("GearboxOut"), Entity:ACF_GetUserVar("Wheels"), Entity:ACF_GetUserVar("Effectors") }
 
 			for _, Singles in ipairs(SingleTargets) do
 				if next(Singles) then
@@ -1227,20 +1130,26 @@ do	-- NET SURFER 2.0
 				end
 			end
 
+			-- Each output also says whether its shaft is close to the angle limit, so the client can color it
+			local Warn = ACF.MaxDriveshaftAngle * ANGLE_MARGIN
+
 			for _, Couples in ipairs(CoupleTargets) do
 				if next(Couples) then
 					for E, L in pairs(Couples) do
+						local _, Angle = ACF.IsDriveshaftAngleExcessive(E, E.In, L)
+						local Output   = { Index = E:EntIndex(), Bent = Angle > Warn }
+
 						if L.Side == 0 then
-							OutputL[#OutputL + 1] = E:EntIndex()
+							OutputL[#OutputL + 1] = Output
 						else
-							OutputR[#OutputR + 1] = E:EntIndex()
+							OutputR[#OutputR + 1] = Output
 						end
 					end
 				end
 			end
 
 			net.Start("ACF_RequestGearboxInfo")
-				net.WriteEntity(Entity)
+				ACF.WriteEntity(Entity)
 
 				net.WriteVector(In)
 				net.WriteVector(OutL)
@@ -1257,16 +1166,20 @@ do	-- NET SURFER 2.0
 				end
 
 				if next(OutputL) then
-					for _, E in ipairs(OutputL) do
-						net.WriteUInt(E, MAX_EDICT_BITS)
+					for _, Output in ipairs(OutputL) do
+						net.WriteUInt(Output.Index, MAX_EDICT_BITS)
+						net.WriteBool(Output.Bent)
 					end
 				end
 
 				if next(OutputR) then
-					for _, E in ipairs(OutputR) do
-						net.WriteUInt(E, MAX_EDICT_BITS)
+					for _, Output in ipairs(OutputR) do
+						net.WriteUInt(Output.Index, MAX_EDICT_BITS)
+						net.WriteBool(Output.Bent)
 					end
 				end
+
+				net.WriteBool(Entity.ACF_Hints and Entity.ACF_Hints.gearbox_overloaded ~= nil or false)
 			net.Send(Ply)
 		end
 	end)
@@ -1297,42 +1210,38 @@ do -- Miscellaneous ------------------------------------
 		self:UpdateOverlay()
 	end
 
+	function ENT:UpdateLinkHints()
+		ACF.Hints.Set(self, "gearbox_no_input", not (next(self.Engines) or next(self.GearboxIn)))
+		ACF.Hints.Set(self, "gearbox_no_output", not (next(self:ACF_GetUserVar("Wheels")) or next(self:ACF_GetUserVar("GearboxOut")) or next(self:ACF_GetUserVar("Effectors"))))
+	end
+
 	-- Prevent people from changing bodygroup
 	function ENT:CanProperty(_, Property)
 		return Property ~= "bodygroups"
 	end
 
-	function ENT:OnRemove()
-		local Class = self.ClassData
-
-		if Class.OnLast then
-			Class.OnLast(self, Class)
-		end
-
-		hook.Run("ACF_OnEntityLast", "acf_gearbox", self, Class)
+	-- Remove-only teardown. Captured by AutoRegisterV2 as OrigOnRemove; the generated OnRemove runs
+	-- ACF_OnEntityLast (which fires the gearbox class' OnLast) + WireLib cleanup around this.
+	function ENT:OnRemove(IsFullUpdate)
+		if IsFullUpdate then return end
 
 		for Engine in pairs(self.Engines) do
 			self:Unlink(Engine)
 		end
 
-		for Wheel in pairs(self.Wheels) do
+		for Wheel in pairs(self:ACF_GetUserVar("Wheels") or {}) do
 			self:Unlink(Wheel)
+
+			-- Only when no other gearbox drives it, since a defined axis is shared by all of a wheel's gearboxes
+			if IsValid(Wheel) and Wheel.ACF_TorqueAxis and not next(Wheel.ACF_Gearboxes or {}) then
+				ACF.SetWheelTorqueAxis(Wheel, nil)
+			end
 		end
 
 		for Gearbox in pairs(self.GearboxIn) do
 			Gearbox:Unlink(self)
 		end
 
-		for Gearbox in pairs(self.GearboxOut) do
-			self:Unlink(Gearbox)
-		end
-
-		for Effector in pairs(self.Effectors) do
-			self:Unlink(Effector)
-		end
-
 		timer.Remove("ACF Gearbox Clock " .. self:EntIndex())
-
-		WireLib.Remove(self)
 	end
 end ----------------------------------------------------

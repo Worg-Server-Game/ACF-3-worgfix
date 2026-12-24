@@ -12,6 +12,8 @@ local function IsValidScale(Scale)
 end
 
 local function CopyMesh(Mesh, Scale)
+	if not Mesh then return end
+
 	local Result = {}
 
 	for I, Hull in ipairs(Mesh) do
@@ -30,7 +32,7 @@ end
 local function GetVolume(Mesh)
 	local Entity = ModelData.Entity
 
-	Entity:PhysicsInitMultiConvex(Mesh)
+	Entity:PhysicsInitMultiConvex(Mesh, nil, Entity.ACF_MassCenterOverride or nil)
 
 	local PhysObj = Entity:GetPhysicsObject()
 
@@ -39,6 +41,7 @@ end
 
 function ModelData.SanitizeMesh(PhysObj)
 	local Mesh = PhysObj:GetMeshConvexes()
+	if not Mesh then return end
 
 	for I, Hull in ipairs(Mesh) do
 		for J, Vertex in ipairs(Hull) do
@@ -107,5 +110,5 @@ function ModelData.GetEntityScale(Entity)
 		end
 	end
 
-	return Entity:GetModelScale()
+	return Entity:GetModelScale() or 1 -- Returns nothing on non-animating entities (e.g. brushes)
 end
